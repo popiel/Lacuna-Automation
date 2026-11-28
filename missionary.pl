@@ -44,7 +44,7 @@ our @food_types;
 our %ships_by_body;
 our $prioritized_specs;
 our %food_production_classes;
-our @balancing_hours = (5, 11, 17, 23);
+our %desired_chains;
 
 our $client;
 our $empire_name;
@@ -692,6 +692,7 @@ sub online_run {
   my @body_ids = resolve_bodies($status);
   return unless @body_ids;
   resolve_exclusions();
+  %desired_chains = ();
 
   my @mcs = locate_mission_commands(\@body_ids);
   emit("no Mission Command on any body; nothing to do"), return unless @mcs;
@@ -730,7 +731,7 @@ sub online_run {
                    && ($_->{rec}{status} || 'active') eq 'active' } @work;
   @todo = sort { $a->{rec}{priority} <=> $b->{rec}{priority} } @todo;
   fulfill_missions(\@todo, \%plan_lists);
-  manage_chains(\@body_ids);
+  reconcile_chains(\@body_ids);
 
   sst_sales($holdings, $listed, $trades_active, \%plan_lists) if $sst_body_id;
   summary($holdings);
@@ -1542,195 +1543,11 @@ sub resolve_exclusions {
   return;
 }
 
-sub reserved_ship_needs {
-  my %needs;
-  my $specs = $prioritized_specs || {};
-  for my $type (keys %$specs) {
-    my ($max_qty) = sort { $b <=> $a } map { $_->{quantity} || 1 } @{$specs->{$type}};
-    $needs{$type} = $max_qty if $max_qty && $max_qty > 0;
-  }
-  return \%needs;
-}
-
-sub reserved_ship_ids {
-  my %ids;
-  my $needs = reserved_ship_needs();
-  for my $type (keys %$needs) {
-    my @all = grep { ($_->{task} || '') eq 'Docked' && ($_->{type} || '') eq $type }
-              map { @$_ } values %ships_by_body;
-    next unless @all;
-    @all = sort { stat_order_key($a) cmp stat_order_key($b) || ($a->{id} || 0) <=> ($b->{id} || 0) } @all;
-    my $n = min($needs->{$type}, scalar @all);
-    $ids{$_->{id}} = 1 for @all[0 .. $n - 1];
-  }
-  return \%ids;
-}
-
-sub duty_candidates {
-  my $body_id = shift;
-  return () if $excluded{$body_id};
-  my %types = Client::trade_ship_types();
-  my $port_level = max(@{$ports_for{$body_id} || [0]});
-  my @docked = grep {
-    ($_->{task} || '') eq 'Docked'
-    && ($_->{hold_size} || 0) > 0
-    && $types{$_->{type} || ''}
-  } @{$ships_by_body{$body_id} || []};
-  my $reserved = reserved_ship_ids();
-  return grep {
-    !($reserved->{$_->{id}})
-    && ($_->{berth_level} || 1) <= $port_level
-  } sort {
-    ($b->{hold_size} || 0) * ($b->{speed} || 0) <=> ($a->{hold_size} || 0) * ($a->{speed} || 0)
-  } @docked;
-}
-
-sub chain_view_percent {
-  my $view = shift;
-  my @chains = @{$view->{supply_chains} || []};
-  return 100 unless @chains;
-  my ($min) = sort { $a <=> $b } map { $_->{percent_transferred} || 0 } @chains;
-  return $min;
-}
-
-sub ensure_chain_capacity {
-  my ($body_id, $view) = @_;
-  return $view if chain_view_percent($view) >= 100;
-  my @candidates = duty_candidates($body_id);
-  while (chain_view_percent($view) < 100 && @candidates) {
-    my $ship = shift @candidates;
-    my $ok = eval { $client->add_ship_to_supply_duty($body_id, $ship->{id}); 1 };
-    if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit_debug("duty add for ship $ship->{id} failed: " . $e->error);
-      next;
-    }
-    die $@ if $@;
-    emit("added ship $ship->{id} ($ship->{type}) to supply duty on " . body_label($body_id));
-    $view = $client->supply_chains($body_id);
-  }
-  return trim_balance_chains($body_id, $view) if chain_view_percent($view) < 100;
-  return $view;
-}
-
-sub trim_balance_chains {
-  my ($body_id, $view) = @_;
-  my $rounds = 0;
-  while ($rounds++ < 8 && chain_view_percent($view) < 100) {
-    my $registry = $client->trade_chain_registry();
-    my @balance = grep {
-      my $reg = $registry->{chains}{$_->{id}};
-      $reg && $reg->{purpose} eq 'balance' && ($_->{resource_hour} || 0) > 0
-    } @{$view->{supply_chains} || []};
-    last unless @balance;
-    my $changed = 0;
-    for my $chain (@balance) {
-      my $new_rate = int(($chain->{resource_hour} || 0) / 2);
-      my $result = eval {
-        $client->update_supply_chain($body_id, $chain->{id},
-                                     $chain->{resource_type}, $new_rate);
-      };
-      if (my $e = Exception::Class->caught('LacunaRPCException')) {
-        emit_debug("balance trim on chain $chain->{id} failed: " . $e->error);
-        next;
-      }
-      die $@ if $@;
-      next unless $result;
-      $view = $result;
-      $changed = 1;
-      emit("trimmed balance chain $chain->{id} to $new_rate/h for mission capacity",
-           "chain");
-    }
-    last unless $changed;
-  }
-  return $view;
-}
-
-sub recycle_balance_chain {
-  my ($body_id, $view) = @_;
-  my $registry = $client->trade_chain_registry();
-  my @balance = grep {
-    my $reg = $registry->{chains}{$_->{id}};
-    $reg && $reg->{purpose} eq 'balance'
-  } @{$view->{supply_chains} || []};
-  return unless @balance;
-  my ($smallest) = sort { ($a->{resource_hour} || 0) <=> ($b->{resource_hour} || 0) } @balance;
-  my $result = eval { $client->delete_supply_chain($body_id, $smallest->{id}) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    emit("slot recycle failed on chain $smallest->{id}: " . $e->error, "chain");
-    return;
-  }
-  die $@ if $@;
-  emit("recycled balance chain $smallest->{id} for a mission slot", "chain");
-  return $result;
-}
-
 sub find_chain_in_view {
   my ($view, $target_id, $resource) = @_;
   return grep {
     (($_->{body}{id} || 0) == $target_id) && (($_->{resource_type} || '') eq $resource)
   } @{$view->{supply_chains} || []};
-}
-
-sub ensure_mission_chain {
-  my ($body_id, $target_id, $resource, $rate, $mission_id) = @_;
-  my $view = $client->supply_chains($body_id);
-  return unless $view;
-  my ($chain) = find_chain_in_view($view, $target_id, $resource);
-  if ($chain) {
-    if (($chain->{resource_hour} || 0) < $rate) {
-      my $result = eval {
-        $client->update_supply_chain($body_id, $chain->{id},
-                                     $chain->{resource_type}, $rate);
-      };
-      if (my $e = Exception::Class->caught('LacunaRPCException')) {
-        emit("chain rate update failed: " . $e->error, "chain");
-        return;
-      }
-      die $@ if $@;
-      return unless $result;
-      $view = $result;
-      ($chain) = grep { $_->{id} == $chain->{id} } @{$view->{supply_chains} || []};
-    }
-    my $registry = $client->trade_chain_registry();
-    my $reg = $registry->{chains}{$chain->{id}};
-    if ($reg) {
-      my $changed;
-      if ($reg->{purpose} eq 'balance') {
-        $reg->{purpose} = 'mission';
-        $reg->{missions} = [$mission_id];
-        $changed = 1;
-      }
-      elsif (!grep { $_ == $mission_id } @{$reg->{missions} || []}) {
-        push @{$reg->{missions}}, $mission_id;
-        $changed = 1;
-      }
-      $client->trade_chain_register($chain->{id}, %$reg) if $changed;
-    }
-  }
-  else {
-    my $max = $view->{max_supply_chains} || 15;
-    if (@{$view->{supply_chains} || []} >= $max) {
-      my $freed = recycle_balance_chain($body_id, $view);
-      return unless $freed;
-      $view = $freed;
-    }
-    my $result = eval {
-      $client->create_supply_chain($body_id, $target_id, $resource, $rate,
-                                  'mission', [$mission_id]);
-    };
-    if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("chain create failed: " . $e->error, "chain");
-      return;
-    }
-    die $@ if $@;
-    return unless $result;
-    $view = $result;
-    ($chain) = find_chain_in_view($view, $target_id, $resource);
-    return unless $chain;
-  }
-  my $capacity_view = ensure_chain_capacity($body_id, $view);
-  ($chain) = grep { $_->{id} == $chain->{id} } @{$capacity_view->{supply_chains} || []};
-  return { chain => $chain, view => $capacity_view };
 }
 
 sub haul_resource {
@@ -1748,6 +1565,14 @@ sub haul_resource {
     my $surplus = ($entry_stored->{resources}{$resource} || 0) - $quantity;
     next unless $surplus > 0;
     my $rate = max(1, int($quantity / $hours) + (($quantity % $hours) ? 1 : 0));
+    my $key = "$body_id|$anchor_id|$resource";
+    if (exists $desired_chains{$key}) {
+      $desired_chains{$key}{rate} += $rate;
+    }
+    else {
+      $desired_chains{$key} = { source => $body_id, target => $anchor_id,
+                                resource => $resource, rate => $rate, purpose => 'mission' };
+    }
     if ($noaction) {
       emit("would chain $resource from " . body_label($body_id) . " to "
            . body_label($anchor_id) . " at $rate/h");
@@ -1755,30 +1580,201 @@ sub haul_resource {
                             resource => $resource, rate => $rate, result => 'simulated' });
       return 'simulated';
     }
-    my $result = ensure_mission_chain($body_id, $anchor_id, $resource, $rate, $rec->{id});
-    next unless $result;
-    my $chain = $result->{chain};
-    emit("chaining $resource from " . body_label($body_id) . " to "
-         . body_label($anchor_id) . " at $chain->{resource_hour}/h"
-         . " ($chain->{percent_transferred}% capacity)");
+    emit("planning chain $resource from " . body_label($body_id) . " to "
+         . body_label($anchor_id) . " at $rate/h");
     record_action($rec, { action => 'chain', from => $body_id, to => $anchor_id,
-                          resource => $resource, rate => $chain->{resource_hour},
-                          percent => $chain->{percent_transferred}, result => 'ok' });
-    if (($chain->{percent_transferred} || 0) < 100) {
-      emit("$rec->{name}: chain at $chain->{percent_transferred}% - duty ships are"
-           . " the bottleneck; consider a bigger supply ship via 'shipbuild'",
-           "blocker");
-      record_action($rec, { action => 'blocker',
-                            note => "chain capacity $chain->{percent_transferred}%" });
-    }
-    if ($chain->{stalled}) {
-      emit("$rec->{name}: chain stalled (source dry); auto-resumes on recovery",
-           "blocker");
-      record_action($rec, { action => 'blocker', note => 'chain stalled' });
-    }
+                          resource => $resource, rate => $rate, result => 'planned' });
     return 'chained';
   }
   return '';
+}
+
+sub build_balance_desired {
+  my ($body_ids, $views) = @_;
+  my ($prod, $net) = net_generation($body_ids, $views);
+  my %tstatus;
+  for my $type (keys %$prod) {
+    my @bodies = grep { !$excluded{$_} && $trade_for{$_} }
+                 keys %{$prod->{$type} // {}};
+    next unless @bodies >= 2;
+    my ($source) = sort { ($net->{$b}{$type} // 0) <=> ($net->{$a}{$type} // 0) } @bodies;
+    my ($target) = sort { ($net->{$a}{$type} // 0) <=> ($net->{$b}{$type} // 0) } @bodies;
+    next unless $source != $target;
+    my $source_net = $net->{$source}{$type} // 0;
+    my $target_net = $net->{$target}{$type} // 0;
+    next unless $source_net > 0;
+    my $delta = $source_net - $target_net;
+    next unless $delta > 0;
+    my $cat = category_for_resource($type) or next;
+    unless (exists $tstatus{$target}) {
+      $tstatus{$target} = $client->estimated_body_status($target);
+    }
+    my $tst = $tstatus{$target};
+    next if $tst && ($tst->{$cat . '_stored'} || 0) > 0.9 * ($tst->{$cat . '_capacity'} || 0);
+    my $key = "$source|$target|$type";
+    next if $desired_chains{$key} && $desired_chains{$key}{purpose} eq 'mission';
+    my $rate = max(1, int($delta / 2));
+    if (exists $desired_chains{$key}) {
+      $desired_chains{$key}{rate} += $rate;
+    }
+    else {
+      $desired_chains{$key} = { source => $source, target => $target,
+                                resource => $type, rate => $rate, purpose => 'balance' };
+    }
+  }
+  return;
+}
+
+sub apply_update {
+  my ($views, $source, $chain, $resource, $rate) = @_;
+  if ($noaction) {
+    emit("would update chain $chain->{id} ($chain->{resource_type}) -> $resource at $rate/h on "
+         . body_label($source), "chain");
+    return;
+  }
+  my $result = eval { $client->update_supply_chain($source, $chain->{id}, $resource, $rate) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    emit("update chain $chain->{id} failed: " . $e->error, "chain");
+    return;
+  }
+  die $@ if $@;
+  return unless $result;
+  $views->{$source} = $result;
+  emit("updated chain $chain->{id} to $resource at $rate/h on " . body_label($source), "chain");
+}
+
+sub apply_create {
+  my ($views, $source, $action) = @_;
+  my $rate = $action->{rate};
+  my $resource = $action->{resource};
+  my $target = $action->{target};
+  my $purpose = $action->{purpose};
+  if ($noaction) {
+    emit("would create chain $resource from " . body_label($source) . " to "
+         . body_label($target) . " at $rate/h ($purpose)", "chain");
+    return;
+  }
+  my $result = eval {
+    $client->create_supply_chain($source, $target, $resource, $rate, $purpose, []);
+  };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    emit("create chain $resource $source -> $target failed: " . $e->error, "chain");
+    return;
+  }
+  die $@ if $@;
+  return unless $result;
+  $views->{$source} = $result;
+  emit("created chain $resource from " . body_label($source) . " to "
+       . body_label($target) . " at $rate/h ($purpose)", "chain");
+}
+
+sub apply_delete {
+  my ($views, $source, $chain) = @_;
+  if ($noaction) {
+    emit("would delete chain $chain->{id} ($chain->{resource_type}) on " . body_label($source), "chain");
+    return;
+  }
+  my $result = eval { $client->delete_supply_chain($source, $chain->{id}) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    emit("delete chain $chain->{id} failed: " . $e->error, "chain");
+    return;
+  }
+  die $@ if $@;
+  return unless $result;
+  $views->{$source} = $result;
+  emit("deleted chain $chain->{id} on " . body_label($source), "chain");
+}
+
+sub reconcile_chains {
+  my $body_ids = shift;
+  my $views = {};
+  for my $body_id (@$body_ids) {
+    next if $excluded{$body_id};
+    next unless $trade_for{$body_id};
+    $current_body_name = body_label($body_id);
+    my $view = $client->supply_chains($body_id) or next;
+    $views->{$body_id} = $view;
+  }
+  $current_body_name = undef;
+
+  build_balance_desired($body_ids, $views);
+
+  my @candidates;
+  for my $key (keys %desired_chains) {
+    my $d = $desired_chains{$key};
+    next unless $views->{ $d->{source} };
+    my $view = $views->{ $d->{source} };
+    my ($chain) = find_chain_in_view($view, $d->{target}, $d->{resource});
+    my $current = $chain ? ($chain->{resource_hour} || 0) : 0;
+    my $pct = $current == 0 ? 100 : abs($d->{rate} - $current) / $current * 100;
+    push @candidates, { %$d, current => $current, pct => $pct, chain => $chain };
+  }
+
+  my $by_source = {};
+  for my $c (@candidates) {
+    push @{$by_source->{ $c->{source} }}, $c;
+  }
+  my @desired_list;
+  for my $source (keys %$by_source) {
+    my $view = $views->{$source} // { supply_chains => [], max_supply_chains => 15 };
+    my $max = $view->{max_supply_chains} || 15;
+    my @sorted = sort {
+      $b->{rate} <=> $a->{rate}
+        || join('|', $a->{target}, $a->{resource})
+           cmp join('|', $b->{target}, $b->{resource})
+    } @{$by_source->{$source}};
+    my $keep = min($max, scalar @sorted);
+    push @desired_list, @sorted[0 .. $keep - 1];
+  }
+
+  my @filtered = grep { $_->{pct} >= 10 } @desired_list;
+  my @action_list = sort {
+    $b->{pct} <=> $a->{pct}
+      || $b->{rate} <=> $a->{rate}
+      || join('|', $a->{source}, $a->{target}, $a->{resource})
+         cmp join('|', $b->{source}, $b->{target}, $b->{resource})
+  } @filtered;
+  splice(@action_list, 10) if @action_list > 10;
+
+  my %desired_keys = map { ( "$_->{source}|$_->{target}|$_->{resource}" ) => 1 } @desired_list;
+
+  for my $action (@action_list) {
+    my $source = $action->{source};
+    next unless $views->{$source};
+    my $view = $views->{$source};
+    my $max = $view->{max_supply_chains} || 15;
+    my ($chain) = find_chain_in_view($view, $action->{target}, $action->{resource});
+    if ($chain) {
+      apply_update($views, $source, $chain, $action->{resource}, $action->{rate});
+      next;
+    }
+    my $count = scalar @{$view->{supply_chains} || []};
+    if ($count < $max) {
+      apply_create($views, $source, $action);
+      next;
+    }
+    my @replace_pool = grep {
+      my $k = "$source|$_->{body}{id}|$_->{resource_type}";
+      !$desired_keys{$k};
+    } @{$view->{supply_chains} || []};
+    @replace_pool = sort {
+      my $a_match = ($a->{resource_type} // '') eq $action->{resource};
+      my $b_match = ($b->{resource_type} // '') eq $action->{resource};
+      $b_match <=> $a_match
+        || ($b->{resource_hour} || 0) <=> ($a->{resource_hour} || 0)
+        || ($a->{id} || 0) <=> ($b->{id} || 0);
+    } @replace_pool;
+    next unless @replace_pool;
+    my $replace = $replace_pool[0];
+    if (($replace->{body}{id} || 0) == $action->{target}) {
+      apply_update($views, $source, $replace, $action->{resource}, $action->{rate});
+    }
+    else {
+      apply_delete($views, $source, $replace);
+      apply_create($views, $source, $action);
+    }
+  }
+  return;
 }
 
 sub transmute_resource {
@@ -2333,7 +2329,8 @@ sub food_type_rate {
   }
   die $@ if $@;
   return 0 unless $buildings;
-  my (%computed, $total);
+  my %computed;
+  my $total = 0;
   for my $building (values %{$buildings->{buildings} || {}}) {
     my $info = $classes{$building->{name}} || next;
     my $level = $building->{level} || next;
@@ -2411,215 +2408,6 @@ sub category_for_resource {
   return;
 }
 
-sub best_shed_target {
-  my ($body_ids, $category, $skip_id) = @_;
-  my ($best, $best_free);
-  for my $body_id (@$body_ids) {
-    next if $body_id == $skip_id || $excluded{$body_id};
-    my $status = $client->estimated_body_status($body_id);
-    next unless $status;
-    my $cap = $status->{$category . '_capacity'} || 0;
-    my $stored = $status->{$category . '_stored'} || 0;
-    my $free = $cap - $stored;
-    next unless $free > 0;
-    if (!defined($best_free) || $free > $best_free) {
-      $best = $body_id;
-      $best_free = $free;
-    }
-  }
-  return $best;
-}
-
-sub manage_chains {
-  my $body_ids = shift;
-  my %views;
-  my $registry = $client->trade_chain_registry();
-  my %seen_ids;
-  for my $body_id (@$body_ids) {
-    next if $excluded{$body_id};
-    next unless $trade_for{$body_id};
-    $current_body_name = body_label($body_id);
-    my $view = $client->supply_chains($body_id) or next;
-    $views{$body_id} = $view;
-    my @adopted;
-    for my $chain (@{$view->{supply_chains} || []}) {
-      $seen_ids{$chain->{id}} = 1;
-      my $reg = $registry->{chains}{$chain->{id}};
-      if (!$reg) {
-        $reg = $client->trade_chain_register($chain->{id}, purpose => 'balance',
-          body_id => $body_id, target_id => $chain->{body}{id},
-          resource => $chain->{resource_type});
-        push @adopted, $chain->{id};
-      }
-      if ($excluded{$chain->{body}{id}}) {
-        if ($noaction) {
-          emit("would delete chain to excluded body " . body_label($chain->{body}{id}),
-               "chain");
-          next;
-        }
-        emit("deleting adopted chain to excluded body " . body_label($chain->{body}{id}),
-             "chain");
-        $client->delete_supply_chain($body_id, $chain->{id});
-        $seen_ids{$chain->{id}} = 0;
-        next;
-      }
-    }
-    emit("adopted " . scalar(@adopted) . " unregistered chain(s)") if @adopted;
-  }
-  $current_body_name = undef;
-  for my $chain_id (keys %{$registry->{chains} || {}}) {
-    next if $seen_ids{$chain_id};
-    $client->trade_chain_forget($chain_id);
-  }
-  restore_balance_chains($body_ids, \%views);
-  shed_overfull_bodies($body_ids, \%views);
-  my $flows = empire_balancing_pass($body_ids, \%views);
-  emit("empire balancing: $flows flow(s) created") if $flows;
-  return \%views;
-}
-
-sub chain_missions_done {
-  my ($reg) = @_;
-  return 1 unless $reg->{purpose} && $reg->{purpose} eq 'mission';
-  return 1 unless $reg->{missions} && @{$reg->{missions}};
-  my @records = all_records($missions_dir);
-  my %status = map { ($_->{id} // -1) => ($_->{status} || 'active') } @records;
-  for my $mission_id (@{$reg->{missions}}) {
-    my $st = $status{$mission_id} // 'active';
-    return 0 if $st eq 'active';
-  }
-  return 1;
-}
-
-sub restore_balance_chains {
-  my ($body_ids, $views) = @_;
-  my $registry = $client->trade_chain_registry();
-  for my $body_id (@$body_ids) {
-    my $view = $views->{$body_id} or next;
-    $current_body_name = body_label($body_id);
-    for my $chain (@{$view->{supply_chains} || []}) {
-      my $reg = $registry->{chains}{$chain->{id}} or next;
-      next unless chain_missions_done($reg);
-      next if ($chain->{resource_type} || '') eq '';
-      my $rate = balance_rate($body_id, $chain->{resource_type});
-      my $current = $chain->{resource_hour} || 0;
-      next if $current == $rate;
-      next if abs($rate - $current) <= max(2, int($current * 0.10));
-      if ($noaction) {
-        emit("would restore chain $chain->{id} ($chain->{resource_type}) from "
-             . "$current/h to balance rate $rate/h", "chain");
-        next;
-      }
-      my $result = eval {
-        $client->update_supply_chain($body_id, $chain->{id},
-                                     $chain->{resource_type}, $rate);
-      };
-      if (my $e = Exception::Class->caught('LacunaRPCException')) {
-        if ($e->code == 1002) {
-          emit("chain $chain->{id} update rejected by the server; forgetting it",
-               "chain");
-          $client->trade_chain_forget($chain->{id});
-          next;
-        }
-        emit("balance restore on chain $chain->{id} failed: " . $e->error, "chain");
-        next;
-      }
-      die $@ if $@;
-      emit("restored chain $chain->{id} ($chain->{resource_type}) from "
-           . "$current/h to balance rate $rate/h", "chain");
-    }
-  }
-  $current_body_name = undef;
-  return;
-}
-
-sub shed_overfull_bodies {
-  my ($body_ids, $views) = @_;
-  for my $body_id (@$body_ids) {
-    next unless $views->{$body_id};
-    $current_body_name = body_label($body_id);
-    my $status = $client->estimated_body_status($body_id);
-    next unless $status;
-    for my $category (qw(ore food water energy waste)) {
-      my $cap = $status->{$category . '_capacity'} || 0;
-      my $stored = $status->{$category . '_stored'} || 0;
-      next unless $cap > 0 && $stored > 0.9 * $cap;
-      my $excess = $stored - 0.9 * $cap;
-      my $stored_entry = $client->trade_stored_resources($body_id, stale => $stored_ttl * 60);
-      my $resources = $stored_entry && $stored_entry->{resources} || {};
-      my @types = grep { (category_for_resource($_) || '') eq $category }
-                  sort { ($resources->{$b} || 0) <=> ($resources->{$a} || 0) }
-                  keys %$resources;
-      my $target = best_shed_target($body_ids, $category, $body_id) or next;
-      for my $type (@types) {
-        last if $excess <= 0;
-        my $have = $resources->{$type} || 0;
-        next unless $have > 0;
-        my $share = int(min($have, $excess));
-        my $rate = max(1, int($share / 24) + (($share % 24) ? 1 : 0));
-        if ($noaction) {
-          emit("would shed $share $type to " . body_label($target)
-               . " at $rate/h", "chain");
-          $excess -= $share;
-          next;
-        }
-        my ($chain) = find_chain_in_view($views->{$body_id}, $target, $type);
-        my $reg = $chain ? $client->trade_chain_registry()->{chains}{$chain->{id}} : undef;
-        if ($chain && $reg && $reg->{purpose} eq 'mission') {
-          $excess -= min($share, $have);
-          next;
-        }
-        if ($chain) {
-          if (($chain->{resource_hour} || 0) < $rate) {
-            my $result = eval {
-              $client->update_supply_chain($body_id, $chain->{id},
-                                           $chain->{resource_type}, $rate);
-            };
-            if (my $e = Exception::Class->caught('LacunaRPCException')) {
-              emit("shed raise for $type failed: " . $e->error, "chain");
-              last;
-            }
-            die $@ if $@;
-            $views->{$body_id} = $result if $result;
-            emit("raised shed chain for $type to $rate/h", "chain");
-          }
-        }
-        else {
-          my $view = $views->{$body_id};
-          if (@{$view->{supply_chains} || []} >= ($view->{max_supply_chains} || 15)) {
-            my $freed = recycle_balance_chain($body_id, $view);
-            last unless $freed;
-            $views->{$body_id} = $freed;
-          }
-          my $result = eval {
-            $client->create_supply_chain($body_id, $target, $type, $rate,
-                                        'balance', []);
-          };
-          if (my $e = Exception::Class->caught('LacunaRPCException')) {
-            emit("shed chain create for $type failed: " . $e->error, "chain");
-            last;
-          }
-          die $@ if $@;
-          next unless $result;
-          $views->{$body_id} = $result;
-          emit("created shed chain for $type to " . body_label($target)
-               . " at $rate/h", "chain");
-        }
-        $excess -= $share;
-      }
-      emit("still over 90% $category capacity after shedding", "chain")
-        if $excess > 0;
-    }
-  }
-  $current_body_name = undef;
-  return;
-}
-
-sub balancing_hour {
-  my $hour = (localtime())[2];
-  return grep { $hour == $_ } @balancing_hours;
-}
-
 sub net_generation {
   my ($body_ids, $views) = @_;
   load_resource_types();
@@ -2643,85 +2431,6 @@ sub net_generation {
     }
   }
   return (\%prod, \%net);
-}
-
-sub empire_balancing_pass {
-  my ($body_ids, $views) = @_;
-  return 0 unless balancing_hour();
-  my ($prod, $net) = net_generation($body_ids, $views);
-  my %spread;
-  for my $type (keys %$prod) {
-    my @rates = values %{$prod->{$type}};
-    next unless @rates >= 2;
-    my ($min, $max) = (min(@rates), max(@rates));
-    $spread{$type} = $max - $min;
-  }
-  my @ranked = sort { ($spread{$b} || 0) <=> ($spread{$a} || 0) }
-               grep { ($spread{$_} || 0) > 0 } keys %spread;
-  my %has_flow;
-  my $registry = $client->trade_chain_registry();
-  for my $body_id (keys %$views) {
-    for my $chain (@{$views->{$body_id}{supply_chains} || []}) {
-      $has_flow{$chain->{resource_type} || ''}{"$body_id>" . $chain->{body}{id}} = 1;
-    }
-  }
-  my %stored;
-  for my $body_id (@$body_ids) {
-    next if $excluded{$body_id};
-    my $entry = $client->trade_stored_resources($body_id, stale => $stored_ttl * 60);
-    $stored{$body_id} = $entry && $entry->{resources} || {};
-  }
-  my $flows = 0;
-  for my $type (@ranked) {
-    last if $flows >= 5;
-    my @bodies = grep { !$excluded{$_} } keys %{$prod->{$type}};
-    next unless @bodies >= 2;
-    my ($source) = sort { ($net->{$b}{$type} || 0) <=> ($net->{$a}{$type} || 0) } @bodies;
-    my ($target) = sort { ($net->{$a}{$type} || 0) <=> ($net->{$b}{$type} || 0) } @bodies;
-    next unless defined($source) && defined($target) && $source != $target;
-    my $source_net = $net->{$source}{$type} || 0;
-    my $target_net = $net->{$target}{$type} || 0;
-    next unless $source_net > 0;
-    my $delta = $source_net - $target_net;
-    next unless $delta > 0;
-    my $tstatus = $client->estimated_body_status($target);
-    my $cat = category_for_resource($type) or next;
-    next if $tstatus && ($tstatus->{$cat . '_stored'} || 0) > 0.9 * ($tstatus->{$cat . '_capacity'} || 0);
-    next if $has_flow{$type}{"$target>$source"};
-    next if $has_flow{$type}{"$source>$target"};
-    my ($existing) = find_chain_in_view($views->{$source} || {supply_chains => []}, $target, $type);
-    next if $existing && ($registry->{chains}{$existing->{id}} || {})->{purpose} eq 'mission';
-    my $rate = max(1, int($delta / 2) + (($delta % 2) ? 1 : 0));
-    if ($noaction) {
-      emit("would balance $type: " . body_label($source) . " -> "
-           . body_label($target) . " at $rate/h (delta $delta/h)", "chain");
-      last;
-    }
-    my $view = $views->{$source} || { supply_chains => [], max_supply_chains => 15 };
-    if (@{$view->{supply_chains} || []} >= ($view->{max_supply_chains} || 15)) {
-      my $freed = recycle_balance_chain($source, $view);
-      next unless $freed;
-      $view = $freed;
-      $views->{$source} = $view;
-    }
-    my $result = eval {
-      $client->create_supply_chain($source, $target, $type, $rate, 'balance', []);
-    };
-    if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("balancing flow for $type failed: " . $e->error, "chain");
-      next;
-    }
-    die $@ if $@;
-    next unless $result;
-    $views->{$source} = $result;
-    $has_flow{$type}{"$source>$target"} = 1;
-    $flows++;
-    emit("balanced $type: " . body_label($source) . " -> " . body_label($target)
-         . " at $rate/h (delta $delta/h)", "chain");
-    my $capacity_view = ensure_chain_capacity($source, $result);
-    $views->{$source} = $capacity_view;
-  }
-  return $flows;
 }
 
 sub run {
