@@ -247,4 +247,110 @@ subtest 'trade_arrivals incoming correlation' => sub {
   is(scalar @{$tracker->{arrivals}}, 2, 'tracker persists the merged list');
 };
 
+package TestClient;
+
+use base 'Client';
+
+sub test_calls { return $_[0]->{test_calls} }
+sub test_calls_for {
+  my ($self, $method) = @_;
+  return grep { $_[1] eq $method ? $_->[1] eq $method : $_->[1] eq $method } @{$self->{test_calls}};
+}
+
+sub call {
+  my $self = shift;
+  my $api = shift;
+  my $method = shift;
+  push @{$self->{test_calls}}, [$api, $method, @_];
+  my $canned = $self->{test_canned}{"$api/$method"};
+  return ref($canned) eq 'CODE' ? $canned->($self, @_) : $canned;
+}
+
+package main;
+
+sub test_chain_client {
+  my %canned = @_;
+  my ($client, $dir) = test_client();
+  $client->{test_calls} = [];
+  $client->{test_canned} = \%canned;
+  bless $client, 'TestClient';
+  seed($client, 'buildings', 10,
+       { buildings => { 502 => { name => 'Trade Ministry', level => 5 } },
+         status => { body => { id => 10 } } });
+  return ($client, $dir);
+}
+
+sub chain_view {
+  my @chains = @_;
+  return { supply_chains => [ @chains ], max_supply_chains => 15 };
+}
+
+subtest 'supply chain wrappers' => sub {
+  plan tests => 17;
+  my ($client) = test_chain_client(
+    'trade/view_supply_chains' => chain_view(),
+  );
+  my $view = $client->supply_chains(10);
+  is(scalar @{$view->{supply_chains}}, 0, 'empty view fetched');
+  is(scalar $client->test_calls_for('view_supply_chains'), 1, 'one RPC for the first fetch');
+  $client->supply_chains(10);
+  is(scalar $client->test_calls_for('view_supply_chains'), 1, 'cached view serves without RPC');
+
+  my $chain = { id => 4242, body => { id => 20 }, building_id => 502,
+                resource_type => 'gold', resource_hour => 100,
+                percent_transferred => 50, stalled => 0 };
+  my ($creator) = test_chain_client(
+    'trade/create_supply_chain' => chain_view($chain),
+  );
+  my $result = $creator->create_supply_chain(10, 20, 'gold', 100, 'mission', [7]);
+  ok($result, 'create returns the view');
+  my ($create_call) = $creator->test_calls_for('create_supply_chain');
+  is_deeply([@$create_call[2..5]], [502, 20, 'gold', 100],
+            'create uses positional (building, target, resource, rate)');
+  my $registry = $creator->trade_chain_registry();
+  is($registry->{chains}{4242}{purpose}, 'mission', 'new chain registered with purpose');
+  is_deeply($registry->{chains}{4242}{missions}, [7], 'mission ids registered');
+  is($registry->{chains}{4242}{target_id}, 20, 'target registered');
+  ok(!exists $registry->{chains}{4242}{nope}, 'registry well-formed');
+
+  my ($updater) = test_chain_client(
+    'trade/update_supply_chain' => chain_view({ %$chain, resource_hour => 300 }),
+  );
+  $result = $updater->update_supply_chain(10, 4242, resource_hour => 300);
+  ok($result, 'update returns the view');
+  my ($update_call) = $updater->test_calls_for('update_supply_chain');
+  my %params = @$update_call[2..$#$update_call];
+  is_deeply(\%params, { building_id => 502, supply_chain_id => 4242, resource_hour => 300 },
+            'update uses named args, rate only');
+
+  my ($deleter) = test_chain_client(
+    'trade/delete_supply_chain' => chain_view(),
+  );
+  $deleter->trade_chain_register(4242, purpose => 'balance', body_id => 10,
+                                 target_id => 20, resource => 'gold');
+  $result = $deleter->delete_supply_chain(10, 4242);
+  ok($result, 'delete returns the view');
+  my ($delete_call) = $deleter->test_calls_for('delete_supply_chain');
+  is_deeply([@$delete_call[2..3]], [502, 4242], 'delete positional (building, chain)');
+  $registry = $deleter->trade_chain_registry();
+  ok(!exists $registry->{chains}{4242}, 'deleted chain forgotten from the registry');
+
+  my ($duty) = test_chain_client(
+    'trade/add_fleet_to_supply_duty' => { status => {} },
+    'trade/remove_supply_fleet' => chain_view(),
+  );
+  $result = $duty->add_ship_to_supply_duty(10, 99);
+  ok($result, 'duty add returns status');
+  my ($duty_call) = $duty->test_calls_for('add_fleet_to_supply_duty');
+  my %duty_params = @$duty_call[2..$#$duty_call];
+  is_deeply(\%duty_params, { building_id => 502, fleet_id => 99 },
+            'duty add uses named args');
+  $result = $duty->add_ship_to_supply_duty(10, 98, 2);
+  my @duty_calls = $duty->test_calls_for('add_fleet_to_supply_duty');
+  $duty_call = $duty_calls[-1];
+  %duty_params = @$duty_call[2..$#$duty_call];
+  is_deeply(\%duty_params, { building_id => 502, fleet_id => 98, quantity => 2 },
+            'optional quantity forwarded');
+};
+
 done_testing();

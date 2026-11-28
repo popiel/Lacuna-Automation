@@ -1490,6 +1490,178 @@ sub trade_arrivals {
   return \%merged;
 }
 
+sub supply_chains {
+  my $self = shift;
+  my $body_id = shift;
+  my $id = "supply_chains_$body_id";
+  my $result = $self->cache_read( type => 'misc', id => $id );
+  return $result if $result;
+  my ($trade) = $self->find_building($body_id, "Trade Ministry");
+  return unless $trade;
+  $result = eval { $self->call(trade => view_supply_chains => $trade->{id}) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return;
+  }
+  die $@ if $@;
+  $self->cache_write( type => 'misc', id => $id,
+                     data => $result, invalid => time() + 3600 );
+  return $result;
+}
+
+sub trade_chain_registry {
+  my $self = shift;
+  return $self->cache_read( type => 'misc', id => 'trade_chain_registry' ) || { chains => {} };
+}
+
+sub trade_chain_registry_save {
+  my $self = shift;
+  my $registry = shift;
+  $self->cache_write( type => 'misc', id => 'trade_chain_registry',
+                     data => $registry, invalid => time() + 7 * 86400 );
+  return;
+}
+
+sub trade_chain_register {
+  my $self = shift;
+  my $chain_id = shift;
+  my %args = @_;
+  my $registry = $self->trade_chain_registry();
+  $registry->{chains}{$chain_id} = {
+    purpose  => $args{purpose}  || 'balance',
+    body_id  => $args{body_id},
+    target_id => $args{target_id},
+    resource => $args{resource},
+    missions => $args{missions} || [],
+  };
+  $self->trade_chain_registry_save($registry);
+  return $registry->{chains}{$chain_id};
+}
+
+sub trade_chain_forget {
+  my $self = shift;
+  my $chain_id = shift;
+  my $registry = $self->trade_chain_registry();
+  delete $registry->{chains}{$chain_id};
+  $self->trade_chain_registry_save($registry);
+  return;
+}
+
+sub _supply_chains_invalidate {
+  my $self = shift;
+  my $body_id = shift;
+  $self->cache_invalidate( type => 'misc', id => "supply_chains_$body_id" );
+  return;
+}
+
+sub _trade_chain_register_new {
+  my $self = shift;
+  my ($body_id, $result, %args) = @_;
+  my $registry = $self->trade_chain_registry();
+  for my $chain (@{$result->{supply_chains} || []}) {
+    my $target_id = $chain->{body}{id} or next;
+    next unless $target_id == $args{target_id};
+    next unless ($chain->{resource_type} || '') eq ($args{resource} || '');
+    next if $registry->{chains}{$chain->{id}};
+    $registry->{chains}{$chain->{id}} = {
+      purpose  => $args{purpose}  || 'balance',
+      body_id  => $body_id,
+      target_id => $target_id,
+      resource => $args{resource},
+      missions => $args{missions} || [],
+    };
+  }
+  $self->trade_chain_registry_save($registry);
+  return;
+}
+
+sub create_supply_chain {
+  my $self = shift;
+  my ($body_id, $target_id, $resource_type, $resource_hour, $purpose, $missions) = @_;
+  my ($trade) = $self->find_building($body_id, "Trade Ministry");
+  return unless $trade;
+  my $result = eval {
+    $self->call(trade => create_supply_chain => $trade->{id}, $target_id,
+                $resource_type, $resource_hour);
+  };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return;
+  }
+  die $@ if $@;
+  $self->_supply_chains_invalidate($body_id);
+  $self->_trade_chain_register_new($body_id, $result,
+    target_id => $target_id, resource => $resource_type,
+    purpose => $purpose, missions => $missions);
+  return $result;
+}
+
+sub update_supply_chain {
+  my $self = shift;
+  my $body_id = shift;
+  my $chain_id = shift;
+  my %args = @_;
+  my ($trade) = $self->find_building($body_id, "Trade Ministry");
+  return unless $trade;
+  my @params = ( building_id => $trade->{id}, supply_chain_id => $chain_id );
+  push @params, ( resource_type => $args{resource_type} ) if defined $args{resource_type};
+  push @params, ( resource_hour  => $args{resource_hour} )  if defined $args{resource_hour};
+  my $result = eval { $self->call(trade => update_supply_chain => @params) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return;
+  }
+  die $@ if $@;
+  $self->_supply_chains_invalidate($body_id);
+  return $result;
+}
+
+sub delete_supply_chain {
+  my $self = shift;
+  my ($body_id, $chain_id) = @_;
+  my ($trade) = $self->find_building($body_id, "Trade Ministry");
+  return unless $trade;
+  my $result = eval { $self->call(trade => delete_supply_chain => $trade->{id}, $chain_id) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return;
+  }
+  die $@ if $@;
+  $self->_supply_chains_invalidate($body_id);
+  $self->trade_chain_forget($chain_id);
+  return $result;
+}
+
+sub add_ship_to_supply_duty {
+  my $self = shift;
+  my ($body_id, $fleet_id, $quantity) = @_;
+  my ($trade) = $self->find_building($body_id, "Trade Ministry");
+  return unless $trade;
+  my @params = ( building_id => $trade->{id}, fleet_id => $fleet_id );
+  push @params, ( quantity => $quantity ) if defined $quantity;
+  my $result = eval { $self->call(trade => add_fleet_to_supply_duty => @params) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return;
+  }
+  die $@ if $@;
+  $self->cache_invalidate( type => 'spaceport_view_all_ships', id => $body_id );
+  $self->_supply_chains_invalidate($body_id);
+  return $result;
+}
+
+sub remove_supply_fleet {
+  my $self = shift;
+  my ($body_id, $fleet_id, $quantity) = @_;
+  my ($trade) = $self->find_building($body_id, "Trade Ministry");
+  return unless $trade;
+  my @params = ( $trade->{id}, $fleet_id );
+  push @params, $quantity if defined $quantity;
+  my $result = eval { $self->call(trade => remove_supply_fleet => @params) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return;
+  }
+  die $@ if $@;
+  $self->cache_invalidate( type => 'spaceport_view_all_ships', id => $body_id );
+  $self->_supply_chains_invalidate($body_id);
+  return $result;
+}
+
 sub transporter_push {
   my $self = shift;
   my $building_id = shift;
