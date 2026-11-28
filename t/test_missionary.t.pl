@@ -1316,11 +1316,11 @@ sub chain_state_client {
         return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
       },
       update_supply_chain => sub {
-        my ($self, $body_id, $chain_id, %opts) = @_;
+        my ($self, $body_id, $chain_id, $resource, $rate) = @_;
         for my $chain (@{$state->{chains}}) {
           next unless $chain->{id} == $chain_id;
-          $chain->{resource_hour} = $opts{resource_hour} if defined $opts{resource_hour};
-          $chain->{resource_type} = $opts{resource_type} if defined $opts{resource_type};
+          $chain->{resource_type} = $resource if defined $resource;
+          $chain->{resource_hour} = $rate if defined $rate;
         }
         return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
       },
@@ -1425,7 +1425,7 @@ subtest 'mission hauling via supply chains' => sub {
   is(scalar @$created, 0, 'existing chain reused, not duplicated');
   my ($update) = $chain_client->calls_for('update_supply_chain');
   ok($update, 'rate bumped on the existing chain');
-  is_deeply([@$update[2..4]], [4242, 'resource_hour', 69],
+  is_deeply([@$update[2..4]], [4242, 'gold', 69],
             'update targets the chain with the mission rate');
   is($state->{registry}{4242}{purpose}, 'mission', 'balance chain repurposed as mission');
   is_deeply($state->{registry}{4242}{missions}, [7], 'mission id attached to taken-over chain');
@@ -1642,12 +1642,14 @@ subtest 'balance rate formulas' => sub {
 };
 
 subtest 'chain lifecycle: reconcile, restore, shed' => sub {
-  plan tests => 10;
+  plan tests => 12;
   my $saved_noaction = $noaction;
   $noaction = 0;
   my $saved = { dir => $missions_dir, excluded => { %excluded },
                 names => { %body_name }, specs => $prioritized_specs,
-                classes => { %food_production_classes }, ttl => $stored_ttl };
+                classes => { %food_production_classes }, ttl => $stored_ttl,
+                hours => [ @balancing_hours ] };
+  @balancing_hours = (3);
   $missions_dir = tempdir(CLEANUP => 1);
   $prioritized_specs = {};
   %food_production_classes = ();
@@ -1711,6 +1713,46 @@ subtest 'chain lifecycle: reconcile, restore, shed' => sub {
   my ($bauxite) = grep { ($_->{resource_type} || '') eq 'bauxite' } @{$state2->{chains}};
   is($bauxite, undef, 'second type not shed when the first covers the excess');
 
+  my ($hysteresis, $state4) = chain_state_client(
+    status => {
+      10 => { ore_hour => 400, ore => { gold => 1000 }, ore_stored => 100,
+              ore_capacity => 100000 },
+    },
+  );
+  $client = $hysteresis;
+  push @{$state4->{chains}}, { id => 5, body => { id => 20 },
+    resource_type => 'gold', resource_hour => 405,
+    percent_transferred => 100, stalled => 0 };
+  $state4->{registry}{5} = { purpose => 'mission', body_id => 10, target_id => 20,
+                            resource => 'gold', missions => [7] };
+  manage_chains([10]);
+  is(scalar $hysteresis->calls_for('update_supply_chain'), 0,
+     'restores within the hysteresis band are skipped (405 vs 400)');
+
+  my ($slotfull, $state5) = chain_state_client(
+    status => {
+      10 => { ore_stored => 9500, ore_capacity => 10000, ore_hour => 0,
+              ore => { gold => 1000 } },
+      20 => { ore_stored => 100, ore_capacity => 100000 },
+    },
+    stored => { 10 => { gold => 9000 } },
+    max_chains => 1,
+  );
+  $client = $slotfull;
+  push @{$state5->{chains}}, { id => 6, body => { id => 20 },
+    resource_type => 'gold', resource_hour => 500,
+    percent_transferred => 100, stalled => 0 };
+  $state5->{registry}{6} = { purpose => 'mission', body_id => 10, target_id => 20,
+                            resource => 'gold', missions => [8] };
+  my $deleted = 0;
+  $slotfull->{responses}{delete_supply_chain} = sub {
+    $deleted++;
+    return { supply_chains => [], max_supply_chains => 1 };
+  };
+  manage_chains([10, 20]);
+  is(scalar $slotfull->calls_for('create_supply_chain'), 0,
+     'no shed creates attempted when the slot is held by a mission chain');
+
   my ($balanced, $state3) = chain_state_client(
     status => {
       10 => { ore_stored => 100, ore_capacity => 100000, ore_hour => 120,
@@ -1730,6 +1772,7 @@ subtest 'chain lifecycle: reconcile, restore, shed' => sub {
   %body_name = ();
   $missions_dir = $saved->{dir};
   %food_production_classes = %{$saved->{classes}};
+  @balancing_hours = @{$saved->{hours}};
 };
 
 subtest 'empire balancing pass' => sub {

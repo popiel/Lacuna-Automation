@@ -1626,7 +1626,8 @@ sub trim_balance_chains {
     for my $chain (@balance) {
       my $new_rate = int(($chain->{resource_hour} || 0) / 2);
       my $result = eval {
-        $client->update_supply_chain($body_id, $chain->{id}, resource_hour => $new_rate);
+        $client->update_supply_chain($body_id, $chain->{id},
+                                     $chain->{resource_type}, $new_rate);
       };
       if (my $e = Exception::Class->caught('LacunaRPCException')) {
         emit_debug("balance trim on chain $chain->{id} failed: " . $e->error);
@@ -1678,7 +1679,8 @@ sub ensure_mission_chain {
   if ($chain) {
     if (($chain->{resource_hour} || 0) < $rate) {
       my $result = eval {
-        $client->update_supply_chain($body_id, $chain->{id}, resource_hour => $rate);
+        $client->update_supply_chain($body_id, $chain->{id},
+                                     $chain->{resource_type}, $rate);
       };
       if (my $e = Exception::Class->caught('LacunaRPCException')) {
         emit("chain rate update failed: " . $e->error, "chain");
@@ -2436,6 +2438,7 @@ sub manage_chains {
   for my $body_id (@$body_ids) {
     next if $excluded{$body_id};
     next unless $trade_for{$body_id};
+    $current_body_name = body_label($body_id);
     my $view = $client->supply_chains($body_id) or next;
     $views{$body_id} = $view;
     my @adopted;
@@ -2461,9 +2464,9 @@ sub manage_chains {
         next;
       }
     }
-    emit("adopted " . scalar(@adopted) . " unregistered chain(s) on " . body_label($body_id))
-      if @adopted;
+    emit("adopted " . scalar(@adopted) . " unregistered chain(s)") if @adopted;
   }
+  $current_body_name = undef;
   for my $chain_id (keys %{$registry->{chains} || {}}) {
     next if $seen_ids{$chain_id};
     $client->trade_chain_forget($chain_id);
@@ -2493,24 +2496,28 @@ sub restore_balance_chains {
   my $registry = $client->trade_chain_registry();
   for my $body_id (@$body_ids) {
     my $view = $views->{$body_id} or next;
+    $current_body_name = body_label($body_id);
     for my $chain (@{$view->{supply_chains} || []}) {
       my $reg = $registry->{chains}{$chain->{id}} or next;
       next unless chain_missions_done($reg);
       next if ($chain->{resource_type} || '') eq '';
       my $rate = balance_rate($body_id, $chain->{resource_type});
-      next if ($chain->{resource_hour} || 0) == $rate;
+      my $current = $chain->{resource_hour} || 0;
+      next if $current == $rate;
+      next if abs($rate - $current) <= max(2, int($current * 0.10));
       if ($noaction) {
-        emit("would restore chain $chain->{id} ($chain->{resource_type}) on "
-             . body_label($body_id) . " to balance rate $rate/h", "chain");
+        emit("would restore chain $chain->{id} ($chain->{resource_type}) from "
+             . "$current/h to balance rate $rate/h", "chain");
         next;
       }
       my $result = eval {
-        $client->update_supply_chain($body_id, $chain->{id}, resource_hour => $rate);
+        $client->update_supply_chain($body_id, $chain->{id},
+                                     $chain->{resource_type}, $rate);
       };
       if (my $e = Exception::Class->caught('LacunaRPCException')) {
         if ($e->code == 1002) {
-          emit("chain $chain->{id} on " . body_label($body_id)
-               . " points at a missing building; forgetting it", "chain");
+          emit("chain $chain->{id} update rejected by the server; forgetting it",
+               "chain");
           $client->trade_chain_forget($chain->{id});
           next;
         }
@@ -2518,10 +2525,11 @@ sub restore_balance_chains {
         next;
       }
       die $@ if $@;
-      emit("restored chain $chain->{id} ($chain->{resource_type}) on "
-           . body_label($body_id) . " to balance rate $rate/h", "chain");
+      emit("restored chain $chain->{id} ($chain->{resource_type}) from "
+           . "$current/h to balance rate $rate/h", "chain");
     }
   }
+  $current_body_name = undef;
   return;
 }
 
@@ -2529,6 +2537,7 @@ sub shed_overfull_bodies {
   my ($body_ids, $views) = @_;
   for my $body_id (@$body_ids) {
     next unless $views->{$body_id};
+    $current_body_name = body_label($body_id);
     my $status = $client->estimated_body_status($body_id);
     next unless $status;
     for my $category (qw(ore food water energy waste)) {
@@ -2549,8 +2558,8 @@ sub shed_overfull_bodies {
         my $share = int(min($have, $excess));
         my $rate = max(1, int($share / 24) + (($share % 24) ? 1 : 0));
         if ($noaction) {
-          emit("would shed $share $type from " . body_label($body_id)
-               . " to " . body_label($target) . " at $rate/h", "chain");
+          emit("would shed $share $type to " . body_label($target)
+               . " at $rate/h", "chain");
           $excess -= $share;
           next;
         }
@@ -2562,34 +2571,47 @@ sub shed_overfull_bodies {
         }
         if ($chain) {
           if (($chain->{resource_hour} || 0) < $rate) {
-            my $result = $client->update_supply_chain($body_id, $chain->{id},
-                                                      resource_hour => $rate);
+            my $result = eval {
+              $client->update_supply_chain($body_id, $chain->{id},
+                                           $chain->{resource_type}, $rate);
+            };
+            if (my $e = Exception::Class->caught('LacunaRPCException')) {
+              emit("shed raise for $type failed: " . $e->error, "chain");
+              last;
+            }
+            die $@ if $@;
             $views->{$body_id} = $result if $result;
-            emit("raised shed chain for $type from " . body_label($body_id)
-                 . " to $rate/h", "chain");
+            emit("raised shed chain for $type to $rate/h", "chain");
           }
         }
         else {
+          my $view = $views->{$body_id};
+          if (@{$view->{supply_chains} || []} >= ($view->{max_supply_chains} || 15)) {
+            my $freed = recycle_balance_chain($body_id, $view);
+            last unless $freed;
+            $views->{$body_id} = $freed;
+          }
           my $result = eval {
             $client->create_supply_chain($body_id, $target, $type, $rate,
                                         'balance', []);
           };
           if (my $e = Exception::Class->caught('LacunaRPCException')) {
-            emit_debug("shed chain create failed: " . $e->error);
+            emit("shed chain create for $type failed: " . $e->error, "chain");
             last;
           }
           die $@ if $@;
           next unless $result;
           $views->{$body_id} = $result;
-          emit("created shed chain for $type from " . body_label($body_id)
-               . " to " . body_label($target) . " at $rate/h", "chain");
+          emit("created shed chain for $type to " . body_label($target)
+               . " at $rate/h", "chain");
         }
         $excess -= $share;
       }
-      emit(body_label($body_id) . " is over 90% $category capacity; shedding",
-           "chain") if $excess > 0;
+      emit("still over 90% $category capacity after shedding", "chain")
+        if $excess > 0;
     }
   }
+  $current_body_name = undef;
   return;
 }
 

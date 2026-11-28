@@ -163,6 +163,26 @@ sub call {
   my $method = shift;
   my @params = @_;
 
+  unshift(@params, $self->session_id) unless "$api/$method" eq "empire/login";
+  return $self->_transact($api, $method, [ @params ]);
+}
+
+sub call_named {
+  my $self = shift;
+  my $api = shift;
+  my $method = shift;
+  my %params = @_;
+
+  $params{session_id} = $self->session_id unless "$api/$method" eq "empire/login";
+  return $self->_transact($api, $method, \%params);
+}
+
+sub _transact {
+  my $self = shift;
+  my $api = shift;
+  my $method = shift;
+  my $params = shift;
+
   # Short-circuit: if we already hit the max-requests limit during the current
   # wall-time hour, return the cached exception instead of making an RPC call
   # that we know will fail.
@@ -178,10 +198,8 @@ sub call {
     }
   }
 
-  unshift(@params, $self->session_id) unless "$api/$method" eq "empire/login";
-
   $api = "/$api" unless $api =~ /^\//;
-  my $message = { jsonrpc => "2.0", id => 1, method => $method, params => [ @params ] };
+  my $message = { jsonrpc => "2.0", id => 1, method => $method, params => $params };
   # warn "Posting to ".($self->{uri} . $api)."\n";
   # warn "Content: ".encode_json($message)."\n";
   my $response = $self->{ua}->post($self->{uri} . $api, Content => encode_json($message));
@@ -211,11 +229,11 @@ sub call {
   } elsif ($result->{error} && $result->{error}{code} == 1010 && $result->{error}{message} =~ /slow down/i) {
     warn "Request throttling active: $result->{error}{message}\nSleeping for 30 seconds before retry.\n";
     sleep 30;
-    return $self->call($api, $method, @_);
+    return $self->_transact($api, $method, $params);
   } elsif ($result->{error} && $result->{error}{code} == 1016 && $self->{captcha_program}) {
     warn "Captcha needed.\n";
     $self->present_captcha();
-    return $self->call($api, $method, @_);
+    return $self->_transact($api, $method, $params);
   } elsif ($result->{error} && $result->{error}{code} == 1014 && $self->{captcha_program}) {
     warn "Captcha answer incorrect.\n";
     $self->present_captcha($result->{error}{data});
@@ -1579,14 +1597,8 @@ sub create_supply_chain {
   my ($body_id, $target_id, $resource_type, $resource_hour, $purpose, $missions) = @_;
   my ($trade) = $self->find_building($body_id, "Trade Ministry");
   return unless $trade;
-  my $result = eval {
-    $self->call(trade => create_supply_chain => $trade->{id}, $target_id,
-                $resource_type, $resource_hour);
-  };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return;
-  }
-  die $@ if $@;
+  my $result = $self->call(trade => create_supply_chain => $trade->{id}, $target_id,
+                           $resource_type, $resource_hour);
   $self->_supply_chains_invalidate($body_id);
   $self->_trade_chain_register_new($body_id, $result,
     target_id => $target_id, resource => $resource_type,
@@ -1596,19 +1608,11 @@ sub create_supply_chain {
 
 sub update_supply_chain {
   my $self = shift;
-  my $body_id = shift;
-  my $chain_id = shift;
-  my %args = @_;
+  my ($body_id, $chain_id, $resource_type, $resource_hour) = @_;
   my ($trade) = $self->find_building($body_id, "Trade Ministry");
   return unless $trade;
-  my @params = ( building_id => $trade->{id}, supply_chain_id => $chain_id );
-  push @params, ( resource_type => $args{resource_type} ) if defined $args{resource_type};
-  push @params, ( resource_hour  => $args{resource_hour} )  if defined $args{resource_hour};
-  my $result = eval { $self->call(trade => update_supply_chain => @params) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return;
-  }
-  die $@ if $@;
+  my $result = $self->call(trade => update_supply_chain => $trade->{id}, $chain_id,
+                           $resource_type, $resource_hour);
   $self->_supply_chains_invalidate($body_id);
   return $result;
 }
@@ -1618,11 +1622,7 @@ sub delete_supply_chain {
   my ($body_id, $chain_id) = @_;
   my ($trade) = $self->find_building($body_id, "Trade Ministry");
   return unless $trade;
-  my $result = eval { $self->call(trade => delete_supply_chain => $trade->{id}, $chain_id) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return;
-  }
-  die $@ if $@;
+  my $result = $self->call(trade => delete_supply_chain => $trade->{id}, $chain_id);
   $self->_supply_chains_invalidate($body_id);
   $self->trade_chain_forget($chain_id);
   return $result;
@@ -1633,13 +1633,9 @@ sub add_ship_to_supply_duty {
   my ($body_id, $fleet_id, $quantity) = @_;
   my ($trade) = $self->find_building($body_id, "Trade Ministry");
   return unless $trade;
-  my @params = ( building_id => $trade->{id}, fleet_id => $fleet_id );
-  push @params, ( quantity => $quantity ) if defined $quantity;
-  my $result = eval { $self->call(trade => add_fleet_to_supply_duty => @params) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return;
-  }
-  die $@ if $@;
+  my %params = ( building_id => $trade->{id}, fleet_id => $fleet_id );
+  $params{quantity} = $quantity if defined $quantity;
+  my $result = $self->call_named(trade => add_fleet_to_supply_duty => %params);
   $self->cache_invalidate( type => 'spaceport_view_all_ships', id => $body_id );
   $self->_supply_chains_invalidate($body_id);
   return $result;
@@ -1652,11 +1648,7 @@ sub remove_supply_fleet {
   return unless $trade;
   my @params = ( $trade->{id}, $fleet_id );
   push @params, $quantity if defined $quantity;
-  my $result = eval { $self->call(trade => remove_supply_fleet => @params) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return;
-  }
-  die $@ if $@;
+  my $result = $self->call(trade => remove_supply_fleet => @params);
   $self->cache_invalidate( type => 'spaceport_view_all_ships', id => $body_id );
   $self->_supply_chains_invalidate($body_id);
   return $result;

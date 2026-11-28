@@ -5,8 +5,10 @@ use Test::More;
 use File::Basename qw(dirname);
 use File::Path qw(make_path);
 use File::Spec;
-use Cwd qw(abs_path);
+use Cwd qw(abs_path cwd);
 use File::Temp qw(tempdir);
+use HTTP::Response;
+use JSON::PP qw(encode_json decode_json);
 
 our $script_dir;
 
@@ -254,16 +256,26 @@ use base 'Client';
 sub test_calls { return $_[0]->{test_calls} }
 sub test_calls_for {
   my ($self, $method) = @_;
-  return grep { $_[1] eq $method ? $_->[1] eq $method : $_->[1] eq $method } @{$self->{test_calls}};
+  return grep { $_->[0] eq $method } @{$self->{test_calls}};
 }
 
 sub call {
   my $self = shift;
   my $api = shift;
   my $method = shift;
-  push @{$self->{test_calls}}, [$api, $method, @_];
+  push @{$self->{test_calls}}, [$method, @_];
   my $canned = $self->{test_canned}{"$api/$method"};
   return ref($canned) eq 'CODE' ? $canned->($self, @_) : $canned;
+}
+
+sub call_named {
+  my $self = shift;
+  my $api = shift;
+  my $method = shift;
+  my %params = @_;
+  push @{$self->{test_calls}}, [$method, %params];
+  my $canned = $self->{test_canned}{"$api/$method"};
+  return ref($canned) eq 'CODE' ? $canned->($self, %params) : $canned;
 }
 
 package main;
@@ -305,7 +317,7 @@ subtest 'supply chain wrappers' => sub {
   my $result = $creator->create_supply_chain(10, 20, 'gold', 100, 'mission', [7]);
   ok($result, 'create returns the view');
   my ($create_call) = $creator->test_calls_for('create_supply_chain');
-  is_deeply([@$create_call[2..5]], [502, 20, 'gold', 100],
+  is_deeply([@$create_call[1..4]], [502, 20, 'gold', 100],
             'create uses positional (building, target, resource, rate)');
   my $registry = $creator->trade_chain_registry();
   is($registry->{chains}{4242}{purpose}, 'mission', 'new chain registered with purpose');
@@ -316,12 +328,11 @@ subtest 'supply chain wrappers' => sub {
   my ($updater) = test_chain_client(
     'trade/update_supply_chain' => chain_view({ %$chain, resource_hour => 300 }),
   );
-  $result = $updater->update_supply_chain(10, 4242, resource_hour => 300);
+  $result = $updater->update_supply_chain(10, 4242, 'gold', 300);
   ok($result, 'update returns the view');
   my ($update_call) = $updater->test_calls_for('update_supply_chain');
-  my %params = @$update_call[2..$#$update_call];
-  is_deeply(\%params, { building_id => 502, supply_chain_id => 4242, resource_hour => 300 },
-            'update uses named args, rate only');
+  is_deeply([@$update_call[1..4]], [502, 4242, 'gold', 300],
+            'update is positional: (building, chain, resource, rate)');
 
   my ($deleter) = test_chain_client(
     'trade/delete_supply_chain' => chain_view(),
@@ -331,7 +342,7 @@ subtest 'supply chain wrappers' => sub {
   $result = $deleter->delete_supply_chain(10, 4242);
   ok($result, 'delete returns the view');
   my ($delete_call) = $deleter->test_calls_for('delete_supply_chain');
-  is_deeply([@$delete_call[2..3]], [502, 4242], 'delete positional (building, chain)');
+  is_deeply([@$delete_call[1..2]], [502, 4242], 'delete positional (building, chain)');
   $registry = $deleter->trade_chain_registry();
   ok(!exists $registry->{chains}{4242}, 'deleted chain forgotten from the registry');
 
@@ -342,15 +353,73 @@ subtest 'supply chain wrappers' => sub {
   $result = $duty->add_ship_to_supply_duty(10, 99);
   ok($result, 'duty add returns status');
   my ($duty_call) = $duty->test_calls_for('add_fleet_to_supply_duty');
-  my %duty_params = @$duty_call[2..$#$duty_call];
+  my %duty_params = @$duty_call[1..$#$duty_call];
   is_deeply(\%duty_params, { building_id => 502, fleet_id => 99 },
-            'duty add uses named args');
+            'duty add posts named params');
   $result = $duty->add_ship_to_supply_duty(10, 98, 2);
   my @duty_calls = $duty->test_calls_for('add_fleet_to_supply_duty');
   $duty_call = $duty_calls[-1];
-  %duty_params = @$duty_call[2..$#$duty_call];
+  %duty_params = @$duty_call[1..$#$duty_call];
   is_deeply(\%duty_params, { building_id => 502, fleet_id => 98, quantity => 2 },
             'optional quantity forwarded');
+};
+
+package FakeUA;
+
+sub new { return bless { posts => [] }, shift }
+
+sub post {
+  my ($self, $url, %args) = @_;
+  push @{$self->{posts}}, JSON::PP::decode_json($args{Content});
+  my $res = HTTP::Response->new(200);
+  if ($self->{error_body}) {
+    $res->content(JSON::PP::encode_json({ jsonrpc => '2.0', id => 1, error => $self->{error_body} }));
+  }
+  else {
+    $res->content(JSON::PP::encode_json({ jsonrpc => '2.0', id => 1,
+      result => { session_id => 'sess-fresh', status => {} } }));
+  }
+  return $res;
+}
+
+package main;
+
+subtest 'wire format and error propagation' => sub {
+  plan tests => 9;
+  my ($client, $dir) = test_client();
+  $client->{session_id} = 'sess-fresh';
+  $client->{session_time} = time();
+  $client->{ua} = FakeUA->new;
+  my $old_cwd = Cwd::cwd();
+  chdir $dir;
+
+  $client->call(trade => update_supply_chain => 502, 4242, 'gold', 300);
+  my $post = $client->{ua}{posts}[-1];
+  is($post->{method}, 'update_supply_chain', 'method posted');
+  is(ref $post->{params}, 'ARRAY', 'positional calls post an array');
+  is_deeply($post->{params}, ['sess-fresh', 502, 4242, 'gold', 300],
+            'positional params are (session, building, chain, resource, rate)');
+
+  $client->call_named(trade => add_fleet_to_supply_duty =>
+                      building_id => 502, fleet_id => 99, quantity => 2);
+  $post = $client->{ua}{posts}[-1];
+  is($post->{method}, 'add_fleet_to_supply_duty', 'named method posted');
+  is(ref $post->{params}, 'HASH', 'named calls post an object');
+  is_deeply($post->{params},
+            { session_id => 'sess-fresh', building_id => 502, fleet_id => 99, quantity => 2 },
+            'named params carry session_id plus the method keys');
+
+  $client->{ua}{error_body} = { code => 1002, message => 'Building does not exist or is not owned by you or any empire you sit.', data => undef };
+  my $threw = eval {
+    $client->update_supply_chain(10, 4242, 'gold', 300);
+    0;
+  };
+  my $e = Exception::Class->caught('LacunaRPCException');
+  ok($e, 'server errors propagate out of the wrappers');
+  is($e->code, 1002, 'error code preserved');
+  like($e->text, qr/Building does not exist/, 'error text preserved');
+
+  chdir $old_cwd;
 };
 
 done_testing();
