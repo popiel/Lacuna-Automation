@@ -17,12 +17,12 @@ BEGIN {
 require $script;
 
 our ($noaction, $quiet, $missions_dir, $debug, $copies_goal, $copies_keep, $list_at,
-     $stored_ttl,
+     $stored_ttl, @exclude_body_names,
      $client, $empire_name, $essentia_floor, $transmute_cap, $sst_body_id,
-     $current_body_name, $server_mission_dir, $server_lib_dir,
+     $current_body_name, $server_mission_dir, $server_lib_dir, $prioritized_specs,
      @ore_types, @food_types,
      %buildings_for, %mc_for, %trade_for, %transporter_for, %ports_for, %yards_for,
-     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body);
+     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded);
 
 $noaction = 1;
 $quiet    = 1;
@@ -1230,6 +1230,16 @@ subtest 'prioritized ship specs' => sub {
   %glyph_halls_cache = %$saved_cache;
 };
 
+subtest 'body label' => sub {
+  plan tests => 4;
+  %body_name = (785996 => 'Noseeum', 577083 => 'Confidence');
+  is(body_label(785996), 'Noseeum', 'known body labeled by name');
+  is(body_label(999), 999, 'unknown id passes through');
+  is(body_label('untracked'), 'untracked', 'non-numeric passes through');
+  is(body_label(undef), '', 'undef safe');
+  %body_name = ();
+};
+
 subtest 'trade ship selection and source gate' => sub {
   plan tests => 6;
   %ships_by_body = (
@@ -1274,6 +1284,261 @@ subtest 'anchor stored via client cache' => sub {
   });
   is_deeply(anchor_stored(44), {}, 'resources-less entry degrades to empty');
   $client = $saved_client;
+};
+
+sub chain_state_client {
+  my (%args) = @_;
+  my $state = { chains => [], percent => 100, next_id => 500, registry => {} };
+  my @created;
+  my $client = FakeClient->new(
+    buildings => {},
+    responses => {
+      supply_chains => sub {
+        my ($self, $body_id) = @_;
+        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ],
+                 max_supply_chains => $args{max_chains} // 15 };
+      },
+      create_supply_chain => sub {
+        my ($self, $body_id, $target_id, $resource, $rate, $purpose, $missions) = @_;
+        my $chain = {
+          id => $state->{next_id}++, body => { id => $target_id },
+          resource_type => $resource, resource_hour => $rate,
+          percent_transferred => $state->{percent}, stalled => 0,
+        };
+        push @{$state->{chains}}, $chain;
+        push @created, [ $body_id, $target_id, $resource, $rate, $purpose, $missions ];
+        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
+      },
+      update_supply_chain => sub {
+        my ($self, $body_id, $chain_id, %opts) = @_;
+        for my $chain (@{$state->{chains}}) {
+          next unless $chain->{id} == $chain_id;
+          $chain->{resource_hour} = $opts{resource_hour} if defined $opts{resource_hour};
+          $chain->{resource_type} = $opts{resource_type} if defined $opts{resource_type};
+        }
+        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
+      },
+      delete_supply_chain => sub {
+        my ($self, $body_id, $chain_id) = @_;
+        $state->{chains} = [ grep { $_->{id} != $chain_id } @{$state->{chains}} ];
+        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
+      },
+      add_ship_to_supply_duty => sub {
+        $state->{percent} = 100;
+        $_->{percent_transferred} = 100 for @{$state->{chains}};
+        return { status => {} };
+      },
+      trade_chain_registry => sub { return { chains => $state->{registry} } },
+      trade_chain_register => sub {
+        my ($self, $chain_id, %fields) = @_;
+        $state->{registry}{$chain_id} = \%fields;
+        return \%fields;
+      },
+      trade_stored_resources => sub {
+        my ($self, $body_id) = @_;
+        return { resources => $args{stored}{$body_id} || {}, _fetched => time() };
+      },
+      estimated_body_status => { ore_stored => 1000000, food_stored => 1000000,
+                                 water_stored => 1000000, energy_stored => 1000000,
+                                 waste_stored => 1000000 },
+    },
+  );
+  return ($client, $state, \@created);
+}
+
+sub chain_haul_entry {
+  my %mission = @_;
+  return {
+    rec => {
+      id => $mission{id} // 7, name => $mission{name} // 'Gold Digger',
+      status => 'active', actions => [], first_seen_epoch => time(),
+      %mission{qw(first_seen_epoch)},
+    },
+    mission => {
+      id => $mission{id} // 7, name => $mission{name} // 'Gold Digger',
+      objectives => $mission{objectives} // ['5,000 gold'],
+      rewards => $mission{rewards} // [],
+    },
+    on => [ { body_id => $mission{anchor} // 20, building_id => 200 } ],
+    class => 'useful',
+  };
+}
+
+subtest 'mission hauling via supply chains' => sub {
+  plan tests => 17;
+  my $saved_noaction = $noaction;
+  $noaction = 0;
+  my $saved = { client => $client, ships => { %ships_by_body }, trade => { %trade_for },
+                ports => { %ports_for }, specs => $prioritized_specs,
+                excluded => { %excluded }, ttl => $stored_ttl };
+  %trade_for = (10 => 502);
+  %ports_for = (10 => [10]);
+  $prioritized_specs = {};
+  %excluded = ();
+  %ships_by_body = (10 => [ { id => 9, type => 'dory', task => 'Docked',
+                              hold_size => 400, speed => 1250, berth_level => 1 } ]);
+  %body_name = (10 => 'Overlook', 20 => 'Secret');
+
+  my ($chain_client, $state, $created) = chain_state_client(
+    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
+  $client = $chain_client;
+
+  my $entry = chain_haul_entry();
+  my $result = haul_resource($entry, 'gold', 4900, 20, [10, 20]);
+  is($result, 'chained', 'haul via chain');
+  is(scalar @$created, 1, 'one chain created');
+  my $c = $created->[0];
+  is_deeply([@$c[0..3]], [10, 20, 'gold', 69], 'rate = ceil(shortfall / 72h)');
+  is($c->[4], 'mission', 'created with mission purpose');
+  is_deeply($c->[5], [7], 'mission id attached');
+  is(scalar $chain_client->calls_for('add_ship_to_supply_duty'), 0,
+     'no duty adds at 100 percent');
+  my ($action) = grep { $_->{action} eq 'chain' } @{$entry->{rec}{actions}};
+  ok($action, 'chain action recorded');
+  is($action->{rate}, 69, 'rate recorded');
+
+  ($chain_client, $state, $created) = chain_state_client(
+    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
+  $client = $chain_client;
+  push @{$state->{chains}}, { id => 4242, body => { id => 20 },
+    resource_type => 'gold', resource_hour => 40,
+    percent_transferred => 100, stalled => 0 };
+  $state->{registry}{4242} = { purpose => 'balance', body_id => 10,
+                               target_id => 20, resource => 'gold', missions => [] };
+  $entry = chain_haul_entry();
+  $result = haul_resource($entry, 'gold', 4900, 20, [10, 20]);
+  is(scalar @$created, 0, 'existing chain reused, not duplicated');
+  my ($update) = $chain_client->calls_for('update_supply_chain');
+  ok($update, 'rate bumped on the existing chain');
+  is_deeply([@$update[2..4]], [4242, 'resource_hour', 69],
+            'update targets the chain with the mission rate');
+  is($state->{registry}{4242}{purpose}, 'mission', 'balance chain repurposed as mission');
+  is_deeply($state->{registry}{4242}{missions}, [7], 'mission id attached to taken-over chain');
+
+  ($chain_client, $state, $created) = chain_state_client(
+    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
+  $client = $chain_client;
+  push @{$state->{chains}}, { id => 4242, body => { id => 20 },
+    resource_type => 'gold', resource_hour => 500,
+    percent_transferred => 100, stalled => 0 };
+  $state->{registry}{4242} = { purpose => 'mission', body_id => 10,
+                               target_id => 20, resource => 'gold', missions => [99] };
+  $entry = chain_haul_entry();
+  $result = haul_resource($entry, 'gold', 4900, 20, [10, 20]);
+  is(scalar $chain_client->calls_for('update_supply_chain'), 0,
+     'higher-rate mission chain left alone');
+  is_deeply($state->{registry}{4242}{missions}, [99, 7],
+            'a second mission joins the chain owner list without duplicates');
+
+  %excluded = (10 => 1);
+  ($chain_client, $state, $created) = chain_state_client(
+    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
+  $client = $chain_client;
+  $entry = chain_haul_entry();
+  $result = haul_resource($entry, 'gold', 4900, 20, [10, 20]);
+  is($result, '', 'excluded source yields no chain');
+  is(scalar @$created, 0, 'nothing created from an excluded body');
+  %excluded = ();
+
+  ($client, $prioritized_specs, %ships_by_body, %trade_for, %ports_for, %body_name)
+    = ($saved->{client}, $saved->{specs}, %{$saved->{ships}}, %{$saved->{trade}},
+       %{$saved->{ports}}, ());
+  %excluded = %{$saved->{excluded}};
+  %body_name = ();
+  $noaction = $saved_noaction;
+};
+
+subtest 'chain capacity and duty ships' => sub {
+  plan tests => 6;
+  my $saved_noaction = $noaction;
+  $noaction = 0;
+  my $saved = { ships => { %ships_by_body }, trade => { %trade_for },
+                ports => { %ports_for }, specs => $prioritized_specs };
+  %trade_for = (10 => 502);
+  %ports_for = (10 => [10]);
+  $prioritized_specs = {};
+  %ships_by_body = (10 => [
+    { id => 1, type => 'dory',   task => 'Docked', hold_size => 400,  speed => 1250, berth_level => 1 },
+    { id => 2, type => 'probe',  task => 'Docked', hold_size => 0,    speed => 5800, berth_level => 1 },
+    { id => 3, type => 'barge',  task => 'Docked', hold_size => 800,  speed => 1100, berth_level => 1 },
+    { id => 4, type => 'galleon', task => 'Travelling', hold_size => 1750, speed => 1250, berth_level => 10 },
+  ]);
+  my @candidates = duty_candidates(10);
+  is_deeply([ map { $_->{id} } @candidates ], [3, 1],
+            'biggest hold x speed docked trade ships; probes and travelling excluded');
+
+  %ports_for = (10 => [1]);
+  @candidates = duty_candidates(10);
+  is_deeply([ map { $_->{id} } @candidates ], [3, 1],
+            'berth filter passes level-1 ships at a level-1 port');
+
+  %ports_for = (10 => [0]);
+  @candidates = duty_candidates(10);
+  is(scalar @candidates, 0, 'no port capacity means no duty candidates');
+
+  $prioritized_specs = { dory => [ { type => 'dory', quantity => 1, speed => 0,
+                                     stealth => 0, hold_size => 0, combat => 0,
+                                     berth_level => 1 } ] };
+  %ports_for = (10 => [10]);
+  @candidates = duty_candidates(10);
+  is_deeply([ map { $_->{id} } @candidates ], [3],
+            'the least-stat dory is reserved for the mission objective');
+
+  my ($chain_client, $state, $created) = chain_state_client(
+    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
+  $client = $chain_client;
+  $state->{percent} = 50;
+  my $entry = chain_haul_entry();
+  haul_resource($entry, 'gold', 4900, 20, [10, 20]);
+  is(scalar $chain_client->calls_for('add_ship_to_supply_duty'), 1,
+     'duty ship added when percent is below 100');
+  is(scalar $chain_client->calls_for('create_supply_chain'), 1,
+     'chain created despite the capacity shortfall');
+
+  ($prioritized_specs, %ships_by_body, %trade_for, %ports_for)
+    = ($saved->{specs}, %{$saved->{ships}}, %{$saved->{trade}}, %{$saved->{ports}});
+  $noaction = $saved_noaction;
+};
+
+subtest 'record-only missions on excluded anchors' => sub {
+  plan tests => 4;
+  my $saved_noaction = $noaction;
+  $noaction = 0;
+  my $saved = { dir => $missions_dir, excluded => { %excluded },
+                ships => { %ships_by_body }, trade => { %trade_for },
+                ports => { %ports_for }, client => $client, specs => $prioritized_specs,
+                names => { %body_name } };
+  $missions_dir = tempdir(CLEANUP => 1);
+  $prioritized_specs = {};
+  %trade_for = (10 => 502, 30 => 503);
+  %ports_for = (10 => [10], 30 => [10]);
+  %body_name = (30 => 'Noseeum');
+  %excluded = (30 => 1);
+  %ships_by_body = (10 => [], 30 => []);
+
+  my $entry = chain_haul_entry(id => 8, anchor => 30, objectives => ['5,000 gold'],
+                               rewards => ['1 Lost City of Tyleon (A) level 1 plan']);
+  $entry->{rec} = record_instance($missions_dir, $entry->{mission}, 30, 300);
+  my ($chain_client, $state, $created) = chain_state_client(
+    stored => { 10 => { gold => 20000 }, 30 => { gold => 0 } });
+  $client = $chain_client;
+
+  fulfill_missions([$entry], { 10 => { plans => [] }, 30 => { plans => [] } });
+  is(scalar $chain_client->calls_for('trade_stored_resources'), 0,
+     'no stored reads for a record-only anchor');
+  is(scalar @$created, 0, 'no chains created toward an excluded anchor');
+  my ($blocker) = grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}};
+  ok($blocker, 'exclusion blocker recorded');
+  like($blocker->{note}, qr/anchor excluded/, 'blocker names the reason');
+
+  %body_name = ();
+  %excluded = %{$saved->{excluded}};
+  ($client, $prioritized_specs) = ($saved->{client}, $saved->{specs});
+  %ships_by_body = %{$saved->{ships}};
+  %trade_for = %{$saved->{trade}};
+  %ports_for = %{$saved->{ports}};
+  $missions_dir = $saved->{dir};
+  $noaction = $saved_noaction;
 };
 
 done_testing();

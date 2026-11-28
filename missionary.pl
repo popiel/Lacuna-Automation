@@ -32,6 +32,8 @@ our $copies_goal = 9;
 our $copies_keep = 6;
 our $list_at     = 20;
 our $stored_ttl  = 30;
+our @exclude_body_names;
+our %excluded;
 our $missions_dir = "missions";
 our $lookback_days = 30;
 our $server_mission_dir = "../lacuna_server/mission/missions";
@@ -40,6 +42,7 @@ our %glyph_halls_cache;
 our @ore_types;
 our @food_types;
 our %ships_by_body;
+our $prioritized_specs;
 
 our $client;
 our $empire_name;
@@ -71,6 +74,9 @@ Usage: $0 [--body Name] [options]
   --keep           LCOT copies retained before selling surplus (default 6)
   --list-at        SST ask price per surplus plan copy (default 20)
   --stored-ttl     Minutes to trust cached stored resources (default 30)
+  --exclude-body / -x
+                   Body excluded from all logistics (repeatable); missions
+                   vended there are record-only (default: none)
   --help           Show this help
 END
 }
@@ -95,6 +101,12 @@ sub emit_debug {
   }
 }
 
+sub body_label {
+  my $id = shift // '';
+  return $id unless $id =~ /^\d+\z/;
+  return $body_name{$id} || $id;
+}
+
 sub parse_args {
   GetOptions(
     "config=s"          => \$config_name,
@@ -109,6 +121,7 @@ sub parse_args {
     "keep=i"            => \$copies_keep,
     "list-at=i"         => \$list_at,
     "stored-ttl=i"      => \$stored_ttl,
+    "exclude-body|x=s"  => \@exclude_body_names,
   ) or die "Try '$0 --help' for usage.\n";
   usage() and exit 0 if $help;
   return;
@@ -676,6 +689,7 @@ sub online_run {
   die $@ if $@;
   my @body_ids = resolve_bodies($status);
   return unless @body_ids;
+  resolve_exclusions();
 
   my @mcs = locate_mission_commands(\@body_ids);
   emit("no Mission Command on any body; nothing to do"), return unless @mcs;
@@ -697,6 +711,7 @@ sub online_run {
   $essentia_floor = compute_essentia_floor($needed, $essentia_floor_override || 20);
 
   my $prioritized = prioritized_objectives($vended);
+  $prioritized_specs = $prioritized->{ships};
   my $rates = empire_resource_rates(\@body_ids);
   my @yard_ids = map { @{$_ || []} } values %yards_for;
   my $context = {
@@ -764,14 +779,14 @@ sub locate_mission_commands {
     $current_body_name = $body_name{$body_id} || $body_id;
     my $buildings = eval { $client->body_buildings($body_id) };
     if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("$body_id: " . $e->error, "buildings");
+      emit(body_label($body_id) . ": " . $e->error, "buildings");
       next;
     }
     die $@ if $@;
     next unless $buildings;
     my @mc = $client->find_building($body_id, "Mission Command");
     unless (@mc) {
-      emit("body $body_id has no Mission Command");
+      emit(body_label($body_id) . " has no Mission Command");
       next;
     }
     my ($trade) = $client->find_building($body_id, "Trade Ministry");
@@ -1399,6 +1414,7 @@ sub nearest_body_with_docked {
   my ($ships_by_body, $mv) = @_;
   my ($best_body, $best_ship, $best_dist);
   for my $body_id (keys %$ships_by_body) {
+    next if $excluded{$body_id};
     my $coords = $body_coords{$body_id} or next;
     for my $ship (@{$ships_by_body->{$body_id}}) {
       next unless ($ship->{task} || '') eq 'Docked';
@@ -1496,6 +1512,7 @@ sub source_could_supply {
 
 sub trade_ship_for {
   my ($body_id, $types_override) = @_;
+  return if $excluded{$body_id};
   my %types = $types_override ? %$types_override : Client::trade_ship_types();
   my @candidates = grep {
     ($_->{task} || '') eq 'Docked'
@@ -1505,46 +1522,256 @@ sub trade_ship_for {
   return (sort { ($b->{hold_size} || 0) <=> ($a->{hold_size} || 0) } @candidates)[0];
 }
 
+sub resolve_exclusions {
+  %excluded = ();
+  return unless @exclude_body_names;
+  for my $name (@exclude_body_names) {
+    my $id = eval { $client->match_planet($name) };
+    if (my $e = Exception::Class->caught('LacunaRPCException')) {
+      emit("$name no longer exists; ignoring the exclusion", "exclude");
+      next;
+    }
+    die $@ if $@;
+    next unless $id;
+    $excluded{$id} = 1;
+    emit("excluding $name (id $id) from all logistics", "exclude");
+  }
+  return;
+}
+
+sub reserved_ship_needs {
+  my %needs;
+  my $specs = $prioritized_specs || {};
+  for my $type (keys %$specs) {
+    my ($max_qty) = sort { $b <=> $a } map { $_->{quantity} || 1 } @{$specs->{$type}};
+    $needs{$type} = $max_qty if $max_qty && $max_qty > 0;
+  }
+  return \%needs;
+}
+
+sub reserved_ship_ids {
+  my %ids;
+  my $needs = reserved_ship_needs();
+  for my $type (keys %$needs) {
+    my @all = grep { ($_->{task} || '') eq 'Docked' && ($_->{type} || '') eq $type }
+              map { @$_ } values %ships_by_body;
+    next unless @all;
+    @all = sort { stat_order_key($a) cmp stat_order_key($b) || ($a->{id} || 0) <=> ($b->{id} || 0) } @all;
+    my $n = min($needs->{$type}, scalar @all);
+    $ids{$_->{id}} = 1 for @all[0 .. $n - 1];
+  }
+  return \%ids;
+}
+
+sub duty_candidates {
+  my $body_id = shift;
+  return () if $excluded{$body_id};
+  my %types = Client::trade_ship_types();
+  my $port_level = max(@{$ports_for{$body_id} || [0]});
+  my @docked = grep {
+    ($_->{task} || '') eq 'Docked'
+    && ($_->{hold_size} || 0) > 0
+    && $types{$_->{type} || ''}
+  } @{$ships_by_body{$body_id} || []};
+  my $reserved = reserved_ship_ids();
+  return grep {
+    !($reserved->{$_->{id}})
+    && ($_->{berth_level} || 1) <= $port_level
+  } sort {
+    ($b->{hold_size} || 0) * ($b->{speed} || 0) <=> ($a->{hold_size} || 0) * ($a->{speed} || 0)
+  } @docked;
+}
+
+sub chain_view_percent {
+  my $view = shift;
+  my @chains = @{$view->{supply_chains} || []};
+  return 100 unless @chains;
+  my ($min) = sort { $a <=> $b } map { $_->{percent_transferred} || 0 } @chains;
+  return $min;
+}
+
+sub ensure_chain_capacity {
+  my ($body_id, $view) = @_;
+  return $view if chain_view_percent($view) >= 100;
+  my @candidates = duty_candidates($body_id);
+  while (chain_view_percent($view) < 100 && @candidates) {
+    my $ship = shift @candidates;
+    my $ok = eval { $client->add_ship_to_supply_duty($body_id, $ship->{id}); 1 };
+    if (my $e = Exception::Class->caught('LacunaRPCException')) {
+      emit_debug("duty add for ship $ship->{id} failed: " . $e->error);
+      next;
+    }
+    die $@ if $@;
+    emit("added ship $ship->{id} ($ship->{type}) to supply duty on " . body_label($body_id));
+    $view = $client->supply_chains($body_id);
+  }
+  return trim_balance_chains($body_id, $view) if chain_view_percent($view) < 100;
+  return $view;
+}
+
+sub trim_balance_chains {
+  my ($body_id, $view) = @_;
+  my $rounds = 0;
+  while ($rounds++ < 8 && chain_view_percent($view) < 100) {
+    my $registry = $client->trade_chain_registry();
+    my @balance = grep {
+      my $reg = $registry->{chains}{$_->{id}};
+      $reg && $reg->{purpose} eq 'balance' && ($_->{resource_hour} || 0) > 0
+    } @{$view->{supply_chains} || []};
+    last unless @balance;
+    my $changed = 0;
+    for my $chain (@balance) {
+      my $new_rate = int(($chain->{resource_hour} || 0) / 2);
+      my $result = eval {
+        $client->update_supply_chain($body_id, $chain->{id}, resource_hour => $new_rate);
+      };
+      if (my $e = Exception::Class->caught('LacunaRPCException')) {
+        emit_debug("balance trim on chain $chain->{id} failed: " . $e->error);
+        next;
+      }
+      die $@ if $@;
+      next unless $result;
+      $view = $result;
+      $changed = 1;
+      emit("trimmed balance chain $chain->{id} to $new_rate/h for mission capacity",
+           "chain");
+    }
+    last unless $changed;
+  }
+  return $view;
+}
+
+sub recycle_balance_chain {
+  my ($body_id, $view) = @_;
+  my $registry = $client->trade_chain_registry();
+  my @balance = grep {
+    my $reg = $registry->{chains}{$_->{id}};
+    $reg && $reg->{purpose} eq 'balance'
+  } @{$view->{supply_chains} || []};
+  return unless @balance;
+  my ($smallest) = sort { ($a->{resource_hour} || 0) <=> ($b->{resource_hour} || 0) } @balance;
+  my $result = eval { $client->delete_supply_chain($body_id, $smallest->{id}) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    emit("slot recycle failed on chain $smallest->{id}: " . $e->error, "chain");
+    return;
+  }
+  die $@ if $@;
+  emit("recycled balance chain $smallest->{id} for a mission slot", "chain");
+  return $result;
+}
+
+sub find_chain_in_view {
+  my ($view, $target_id, $resource) = @_;
+  return grep {
+    (($_->{body}{id} || 0) == $target_id) && (($_->{resource_type} || '') eq $resource)
+  } @{$view->{supply_chains} || []};
+}
+
+sub ensure_mission_chain {
+  my ($body_id, $target_id, $resource, $rate, $mission_id) = @_;
+  my $view = $client->supply_chains($body_id);
+  return unless $view;
+  my ($chain) = find_chain_in_view($view, $target_id, $resource);
+  if ($chain) {
+    if (($chain->{resource_hour} || 0) < $rate) {
+      my $result = eval {
+        $client->update_supply_chain($body_id, $chain->{id}, resource_hour => $rate);
+      };
+      if (my $e = Exception::Class->caught('LacunaRPCException')) {
+        emit("chain rate update failed: " . $e->error, "chain");
+        return;
+      }
+      die $@ if $@;
+      return unless $result;
+      $view = $result;
+      ($chain) = grep { $_->{id} == $chain->{id} } @{$view->{supply_chains} || []};
+    }
+    my $registry = $client->trade_chain_registry();
+    my $reg = $registry->{chains}{$chain->{id}};
+    if ($reg) {
+      my $changed;
+      if ($reg->{purpose} eq 'balance') {
+        $reg->{purpose} = 'mission';
+        $reg->{missions} = [$mission_id];
+        $changed = 1;
+      }
+      elsif (!grep { $_ == $mission_id } @{$reg->{missions} || []}) {
+        push @{$reg->{missions}}, $mission_id;
+        $changed = 1;
+      }
+      $client->trade_chain_register($chain->{id}, %$reg) if $changed;
+    }
+  }
+  else {
+    my $max = $view->{max_supply_chains} || 15;
+    if (@{$view->{supply_chains} || []} >= $max) {
+      my $freed = recycle_balance_chain($body_id, $view);
+      return unless $freed;
+      $view = $freed;
+    }
+    my $result = eval {
+      $client->create_supply_chain($body_id, $target_id, $resource, $rate,
+                                  'mission', [$mission_id]);
+    };
+    if (my $e = Exception::Class->caught('LacunaRPCException')) {
+      emit("chain create failed: " . $e->error, "chain");
+      return;
+    }
+    die $@ if $@;
+    return unless $result;
+    $view = $result;
+    ($chain) = find_chain_in_view($view, $target_id, $resource);
+    return unless $chain;
+  }
+  my $capacity_view = ensure_chain_capacity($body_id, $view);
+  ($chain) = grep { $_->{id} == $chain->{id} } @{$capacity_view->{supply_chains} || []};
+  return { chain => $chain, view => $capacity_view };
+}
+
 sub haul_resource {
   my ($entry, $resource, $quantity, $anchor_id, $body_ids) = @_;
   my $rec = $entry->{rec};
   my $expiry = ($rec->{first_seen_epoch} || time()) + 72 * 3600;
+  my $hours = max(1, ($expiry - time()) / 3600);
   for my $body_id (@$body_ids) {
     next unless $body_id != $anchor_id;
+    next if $excluded{$body_id};
     next unless $trade_for{$body_id};
     next unless source_could_supply($body_id, $resource, $quantity);
     my $entry_stored = $client->trade_stored_resources($body_id, stale => $stored_ttl * 60);
     next unless $entry_stored && $entry_stored->{resources};
     my $surplus = ($entry_stored->{resources}{$resource} || 0) - $quantity;
     next unless $surplus > 0;
-    my $ship = trade_ship_for($body_id);
-    next unless $ship;
-    my $load = min($quantity, $ship->{hold_size} || 0, $surplus);
-    next unless $load > 0;
-    emit("hauling $load $resource from $body_id to $anchor_id on ship $ship->{id}");
+    my $rate = max(1, int($quantity / $hours) + (($quantity % $hours) ? 1 : 0));
     if ($noaction) {
-      record_action($rec, { action => 'haul', resource => $resource,
-                             quantity => $load, from => $body_id, result => 'simulated' });
+      emit("would chain $resource from " . body_label($body_id) . " to "
+           . body_label($anchor_id) . " at $rate/h");
+      record_action($rec, { action => 'chain', from => $body_id, to => $anchor_id,
+                            resource => $resource, rate => $rate, result => 'simulated' });
       return 'simulated';
     }
-    my $result = eval {
-      $client->trade_push($trade_for{$body_id}, $anchor_id,
-                          [ { type => $resource, quantity => $load } ],
-                          { ship_id => $ship->{id} });
-    };
-    if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("haul $resource: " . $e->error, "haul");
-      next;
+    my $result = ensure_mission_chain($body_id, $anchor_id, $resource, $rate, $rec->{id});
+    next unless $result;
+    my $chain = $result->{chain};
+    emit("chaining $resource from " . body_label($body_id) . " to "
+         . body_label($anchor_id) . " at $chain->{resource_hour}/h"
+         . " ($chain->{percent_transferred}% capacity)");
+    record_action($rec, { action => 'chain', from => $body_id, to => $anchor_id,
+                          resource => $resource, rate => $chain->{resource_hour},
+                          percent => $chain->{percent_transferred}, result => 'ok' });
+    if (($chain->{percent_transferred} || 0) < 100) {
+      emit("$rec->{name}: chain at $chain->{percent_transferred}% - duty ships are"
+           . " the bottleneck; consider a bigger supply ship via 'shipbuild'",
+           "blocker");
+      record_action($rec, { action => 'blocker',
+                            note => "chain capacity $chain->{percent_transferred}%" });
     }
-    die $@ if $@;
-    my $eta = Client::parse_time(($result->{ship} || $result->{fleet} || {})->{date_arrives});
-    record_action($rec, { action => 'haul', resource => $resource, quantity => $load,
-                           from => $body_id, result => 'ok', eta => $eta });
-    emit("hauled; " . ($eta ? "arrives " . Client::format_time($eta) : 'arrival unknown'));
-    emit("note: arrival " . ($eta ? Client::format_time($eta) : '?')
-         . " vs posting expiry " . Client::format_time($expiry))
-      if $eta && $eta > $expiry;
-    return 'hauled';
+    if ($chain->{stalled}) {
+      emit("$rec->{name}: chain stalled (source dry); auto-resumes on recovery",
+           "blocker");
+      record_action($rec, { action => 'blocker', note => 'chain stalled' });
+    }
+    return 'chained';
   }
   return '';
 }
@@ -1557,7 +1784,8 @@ sub transmute_resource {
   return '' if $essentia - 3 < $essentia_floor;
   my $stored = anchor_stored($anchor_id);
   return '' unless ($stored->{$have_res} || 0) > $quantity;
-  emit("transmuting $quantity $have_res into $want_res on $anchor_id (3 essentia)");
+  emit("transmuting $quantity $have_res into $want_res on " . body_label($anchor_id)
+       . " (3 essentia)");
   if ($noaction) {
     record_action($rec, { action => 'transmute', have => $have_res, want => $want_res,
                            quantity => $quantity, result => 'simulated' });
@@ -1605,6 +1833,7 @@ sub transfer_ships {
   for my $body_id (@$body_ids) {
     last if $slots <= 0;
     next unless $body_id != $anchor_id;
+    next if $excluded{$body_id};
     my @spare = grep {
       ($_->{task} || '') eq 'Docked'
     } @{$ships_by_body->{$body_id} || []};
@@ -1615,7 +1844,8 @@ sub transfer_ships {
         next unless ship_meets_spec($ship, $spec);
         next if $used_elsewhere->{$ship->{id}};
         $used_elsewhere->{$ship->{id}} = 1;
-        emit("transferring $ship->{type} $ship->{id} from $body_id to anchor $anchor_id");
+        emit("transferring $ship->{type} $ship->{id} from " . body_label($body_id)
+             . " to anchor " . body_label($anchor_id));
         if ($noaction) {
           record_action($rec, { action => 'transfer', ship_id => $ship->{id},
                                  result => 'simulated', eta => time() + 3600 });
@@ -1660,12 +1890,14 @@ sub push_cargo {
   my $rec = $entry->{rec};
   for my $body_id (@$body_ids) {
     next unless $body_id != $anchor_id;
+    next if $excluded{$body_id};
     next unless $trade_for{$body_id};
     my $item = $find_cargo->($body_id);
     next unless $item;
     my $ship = trade_ship_for($body_id);
     next unless $ship;
-    emit("pushing $kind cargo from $body_id to $anchor_id on ship $ship->{id}");
+    emit("pushing $kind cargo from " . body_label($body_id) . " to "
+         . body_label($anchor_id) . " on ship $ship->{id}");
     if ($noaction) {
       record_action($rec, { action => 'push', kind => $kind, from => $body_id,
                              result => 'simulated' });
@@ -1700,6 +1932,13 @@ sub fulfill_missions {
     my $building = $on->{building_id};
     $current_body_name = $body_name{$anchor} || $anchor;
     my $objectives = parse_items($entry->{mission}{objectives});
+    if ($excluded{$anchor}) {
+      emit("$rec->{name}: anchor $current_body_name excluded (abandoning);"
+           . " record-only", "blocker");
+      record_action($rec, { action => 'blocker', note => 'anchor excluded (abandoning)' });
+      write_json_file(record_path($missions_dir, $rec), $rec);
+      next;
+    }
     emit("fulfilling $rec->{name} (id $rec->{id})");
     my $pending = 0;
 
@@ -1727,7 +1966,7 @@ sub fulfill_missions {
       my $need = $objectives->{resources}{$resource};
       next if ($stored->{$resource} || 0) >= $need;
       my $short = $need - ($stored->{$resource} || 0);
-      emit("$rec->{name}: short $short $resource on $anchor", "shortfall");
+      emit("$rec->{name}: short $short $resource on " . body_label($anchor), "shortfall");
       my $result = haul_resource($entry, $resource, $short, $anchor, \@body_ids);
       $pending++ if $result;
       if (!$result && $transmute_cap > 0) {
@@ -1749,7 +1988,8 @@ sub fulfill_missions {
     my $anchor_happiness = eval { $client->body_status($anchor)->{happiness} } || 0;
     if ($objectives->{happiness} && $anchor_happiness < $objectives->{happiness}) {
       my $short = $objectives->{happiness} - $anchor_happiness;
-      emit("$rec->{name}: short $short happiness on $anchor (not haulable)", "blocker");
+      emit("$rec->{name}: short $short happiness on " . body_label($anchor)
+           . " (not haulable)", "blocker");
       record_action($rec, { action => 'blocker', note => "short $short happiness" });
       $pending++;
     }
@@ -1978,6 +2218,7 @@ sub sst_sales {
   if (!$copy) {
     SOURCE: for my $body_id (sort keys %$plan_lists) {
       next unless $body_id != $sst_body_id;
+      next if $excluded{$body_id};
       next unless $trade_for{$body_id};
       my ($source) = grep {
         ($_->{plan_type} || '') =~ /^LCOT\Q$letter\E\z/i && ($_->{quantity} || 0) > 0
@@ -1985,9 +2226,10 @@ sub sst_sales {
       next unless $source;
       my $ship = trade_ship_for($body_id);
       next unless $ship;
-      emit("hauling LCOT$letter plan copy from $body_id to $sst_body_id for listing");
+      emit("hauling LCOT$letter plan copy from " . body_label($body_id) . " to "
+           . body_label($sst_body_id) . " for listing");
       if ($noaction) {
-        emit("simulated: would push plan LCOT$letter to $sst_body_id");
+        emit("simulated: would push plan LCOT$letter to " . body_label($sst_body_id));
         return;
       }
       my $ok = eval {
