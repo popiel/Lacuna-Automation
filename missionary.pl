@@ -2347,7 +2347,7 @@ sub food_type_rate {
   my $status = $client->estimated_body_status($body_id);
   my $food_hour = ($status && $status->{food_hour}) || 0;
   my $factor = $food_hour > 0 ? $food_hour / $total : 1;
-  return int($computed{$resource} * $factor);
+  return int(($computed{$resource} || 0) * $factor);
 }
 
 sub excavator_rates {
@@ -2449,6 +2449,11 @@ sub manage_chains {
         push @adopted, $chain->{id};
       }
       if ($excluded{$chain->{body}{id}}) {
+        if ($noaction) {
+          emit("would delete chain to excluded body " . body_label($chain->{body}{id}),
+               "chain");
+          next;
+        }
         emit("deleting adopted chain to excluded body " . body_label($chain->{body}{id}),
              "chain");
         $client->delete_supply_chain($body_id, $chain->{id});
@@ -2494,10 +2499,21 @@ sub restore_balance_chains {
       next if ($chain->{resource_type} || '') eq '';
       my $rate = balance_rate($body_id, $chain->{resource_type});
       next if ($chain->{resource_hour} || 0) == $rate;
+      if ($noaction) {
+        emit("would restore chain $chain->{id} ($chain->{resource_type}) on "
+             . body_label($body_id) . " to balance rate $rate/h", "chain");
+        next;
+      }
       my $result = eval {
         $client->update_supply_chain($body_id, $chain->{id}, resource_hour => $rate);
       };
       if (my $e = Exception::Class->caught('LacunaRPCException')) {
+        if ($e->code == 1002) {
+          emit("chain $chain->{id} on " . body_label($body_id)
+               . " points at a missing building; forgetting it", "chain");
+          $client->trade_chain_forget($chain->{id});
+          next;
+        }
         emit("balance restore on chain $chain->{id} failed: " . $e->error, "chain");
         next;
       }
@@ -2530,8 +2546,14 @@ sub shed_overfull_bodies {
         last if $excess <= 0;
         my $have = $resources->{$type} || 0;
         next unless $have > 0;
-        my $share = min($have, $excess);
+        my $share = int(min($have, $excess));
         my $rate = max(1, int($share / 24) + (($share % 24) ? 1 : 0));
+        if ($noaction) {
+          emit("would shed $share $type from " . body_label($body_id)
+               . " to " . body_label($target) . " at $rate/h", "chain");
+          $excess -= $share;
+          next;
+        }
         my ($chain) = find_chain_in_view($views->{$body_id}, $target, $type);
         my $reg = $chain ? $client->trade_chain_registry()->{chains}{$chain->{id}} : undef;
         if ($chain && $reg && $reg->{purpose} eq 'mission') {
@@ -2648,6 +2670,11 @@ sub empire_balancing_pass {
     my ($existing) = find_chain_in_view($views->{$source} || {supply_chains => []}, $target, $type);
     next if $existing && ($registry->{chains}{$existing->{id}} || {})->{purpose} eq 'mission';
     my $rate = max(1, int($delta / 2) + (($delta % 2) ? 1 : 0));
+    if ($noaction) {
+      emit("would balance $type: " . body_label($source) . " -> "
+           . body_label($target) . " at $rate/h (delta $delta/h)", "chain");
+      last;
+    }
     my $view = $views->{$source} || { supply_chains => [], max_supply_chains => 15 };
     if (@{$view->{supply_chains} || []} >= ($view->{max_supply_chains} || 15)) {
       my $freed = recycle_balance_chain($source, $view);
