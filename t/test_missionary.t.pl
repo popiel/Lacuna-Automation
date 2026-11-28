@@ -20,7 +20,7 @@ our ($noaction, $quiet, $missions_dir, $debug, $copies_goal, $copies_keep, $list
      $stored_ttl, @exclude_body_names,
      $client, $empire_name, $essentia_floor, $transmute_cap, $sst_body_id,
      $current_body_name, $server_mission_dir, $server_lib_dir, $prioritized_specs,
-     @ore_types, @food_types,
+     @ore_types, @food_types, @balancing_hours,
      %buildings_for, %mc_for, %trade_for, %transporter_for, %ports_for, %yards_for,
      %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded,
      %food_production_classes);
@@ -1730,6 +1730,98 @@ subtest 'chain lifecycle: reconcile, restore, shed' => sub {
   %body_name = ();
   $missions_dir = $saved->{dir};
   %food_production_classes = %{$saved->{classes}};
+};
+
+subtest 'empire balancing pass' => sub {
+  plan tests => 12;
+  my $saved_noaction = $noaction;
+  $noaction = 0;
+  my $saved = { hours => [ @balancing_hours ], excluded => { %excluded },
+                names => { %body_name }, classes => { %food_production_classes },
+                dir => $missions_dir, specs => $prioritized_specs, ttl => $stored_ttl };
+  $missions_dir = tempdir(CLEANUP => 1);
+  $prioritized_specs = {};
+  %food_production_classes = ();
+  %body_name = (10 => 'Overlook', 20 => 'Secret');
+  %excluded = ();
+  @balancing_hours = ((localtime())[2]);
+
+  my ($client2, $state) = chain_state_client(
+    status => {
+      10 => { ore_hour => 400, ore => { gold => 1000 }, ore_stored => 100,
+              ore_capacity => 100000 },
+      20 => { ore_hour => 0, ore => { gold => 0 }, ore_stored => 100,
+              ore_capacity => 100000 },
+    },
+  );
+  $client = $client2;
+  %trade_for = (10 => 502, 20 => 503);
+  my $views = { 10 => { supply_chains => [], max_supply_chains => 15 },
+                20 => { supply_chains => [], max_supply_chains => 15 } };
+  my $flows = empire_balancing_pass([10, 20], $views);
+  is($flows, 1, 'one balancing flow in the gated hour');
+  my ($chain) = @{$state->{chains}};
+  ok($chain, 'flow chain created');
+  is($chain->{resource_type}, 'gold', 'flow carries the spread resource');
+  is($chain->{body}{id}, 20, 'flow goes from surplus to deficit');
+  is($chain->{resource_hour}, 200, 'flow rate is half the generation delta');
+  is($state->{registry}{$chain->{id}}{purpose}, 'balance', 'flow registered as balance');
+
+  my ($client3, $state3) = chain_state_client(
+    status => {
+      10 => { ore_hour => 400, ore => { gold => 1000 }, ore_stored => 100, ore_capacity => 100000 },
+      20 => { ore_hour => 0, ore => { gold => 0 }, ore_stored => 100, ore_capacity => 100000 },
+    },
+  );
+  $client = $client3;
+  push @{$state3->{chains}}, { id => 77, body => { id => 10 }, resource_type => 'gold',
+    resource_hour => 10, percent_transferred => 100, stalled => 0 };
+  $views = { 20 => { supply_chains => [ map { {%$_} } @{$state3->{chains}} ],
+                     max_supply_chains => 15 },
+             10 => { supply_chains => [], max_supply_chains => 15 } };
+  $state3->{registry}{77} = { purpose => 'balance', body_id => 20, target_id => 10,
+                             resource => 'gold', missions => [] };
+  $flows = empire_balancing_pass([10, 20], $views);
+  is($flows, 0, 'existing reverse flow blocks a circular chain');
+
+  my ($client4, $state4) = chain_state_client(
+    status => {
+      10 => { ore_hour => 400, ore => { gold => 1000 }, ore_stored => 100, ore_capacity => 100000 },
+      20 => { ore_hour => 0, ore => { gold => 0 }, ore_stored => 100, ore_capacity => 100000 },
+    },
+  );
+  $client = $client4;
+  push @{$state4->{chains}}, { id => 78, body => { id => 20 }, resource_type => 'gold',
+    resource_hour => 500, percent_transferred => 100, stalled => 0 };
+  $views = { 10 => { supply_chains => [ map { {%$_} } @{$state4->{chains}} ],
+                     max_supply_chains => 15 },
+             20 => { supply_chains => [], max_supply_chains => 15 } };
+  $state4->{registry}{78} = { purpose => 'mission', body_id => 10, target_id => 20,
+                             resource => 'gold', missions => [42] };
+  $flows = empire_balancing_pass([10, 20], $views);
+  is($flows, 0, 'a mission chain on the pair blocks a parallel balance flow');
+  is(scalar @{$state4->{chains}}, 1, 'no extra chain was created');
+  is($state4->{chains}[0]{resource_hour}, 500, 'mission chain rate untouched');
+
+  @balancing_hours = (3);
+  my ($client5, $state5) = chain_state_client(
+    status => {
+      10 => { ore_hour => 400, ore => { gold => 1000 }, ore_stored => 100, ore_capacity => 100000 },
+      20 => { ore_hour => 0, ore => { gold => 0 }, ore_stored => 100, ore_capacity => 100000 },
+    },
+  );
+  $client = $client5;
+  $flows = empire_balancing_pass([10, 20], { 10 => { supply_chains => [], max_supply_chains => 15 },
+                                              20 => { supply_chains => [], max_supply_chains => 15 } });
+  is($flows, 0, 'no flows outside the gated hours');
+  is(scalar @{$state5->{chains}}, 0, 'nothing created outside the gate');
+
+  $noaction = $saved_noaction;
+  @balancing_hours = @{$saved->{hours}};
+  %excluded = %{$saved->{excluded}};
+  %body_name = ();
+  %food_production_classes = %{$saved->{classes}};
+  $missions_dir = $saved->{dir};
 };
 
 done_testing();

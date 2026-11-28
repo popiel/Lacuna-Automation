@@ -44,6 +44,7 @@ our @food_types;
 our %ships_by_body;
 our $prioritized_specs;
 our %food_production_classes;
+our @balancing_hours = (5, 11, 17, 23);
 
 our $client;
 our $empire_name;
@@ -2464,6 +2465,8 @@ sub manage_chains {
   }
   restore_balance_chains($body_ids, \%views);
   shed_overfull_bodies($body_ids, \%views);
+  my $flows = empire_balancing_pass($body_ids, \%views);
+  emit("empire balancing: $flows flow(s) created") if $flows;
   return \%views;
 }
 
@@ -2566,6 +2569,110 @@ sub shed_overfull_bodies {
     }
   }
   return;
+}
+
+sub balancing_hour {
+  my $hour = (localtime())[2];
+  return grep { $hour == $_ } @balancing_hours;
+}
+
+sub net_generation {
+  my ($body_ids, $views) = @_;
+  load_resource_types();
+  my @types = (@ore_types, @food_types, qw(water energy));
+  my (%prod, %net);
+  for my $body_id (@$body_ids) {
+    next if $excluded{$body_id};
+    for my $type (@types) {
+      my $rate = balance_rate($body_id, $type);
+      $prod{$type}{$body_id} = $rate;
+      $net{$body_id}{$type} += $rate;
+    }
+  }
+  for my $body_id (keys %$views) {
+    for my $chain (@{$views->{$body_id}{supply_chains} || []}) {
+      my $type = $chain->{resource_type} || '';
+      next unless $type;
+      my $eff = ($chain->{resource_hour} || 0) * (($chain->{percent_transferred} || 0) / 100);
+      $net{$body_id}{$type} -= $eff;
+      $net{$chain->{body}{id}}{$type} += $eff;
+    }
+  }
+  return (\%prod, \%net);
+}
+
+sub empire_balancing_pass {
+  my ($body_ids, $views) = @_;
+  return 0 unless balancing_hour();
+  my ($prod, $net) = net_generation($body_ids, $views);
+  my %spread;
+  for my $type (keys %$prod) {
+    my @rates = values %{$prod->{$type}};
+    next unless @rates >= 2;
+    my ($min, $max) = (min(@rates), max(@rates));
+    $spread{$type} = $max - $min;
+  }
+  my @ranked = sort { ($spread{$b} || 0) <=> ($spread{$a} || 0) }
+               grep { ($spread{$_} || 0) > 0 } keys %spread;
+  my %has_flow;
+  my $registry = $client->trade_chain_registry();
+  for my $body_id (keys %$views) {
+    for my $chain (@{$views->{$body_id}{supply_chains} || []}) {
+      $has_flow{$chain->{resource_type} || ''}{"$body_id>" . $chain->{body}{id}} = 1;
+    }
+  }
+  my %stored;
+  for my $body_id (@$body_ids) {
+    next if $excluded{$body_id};
+    my $entry = $client->trade_stored_resources($body_id, stale => $stored_ttl * 60);
+    $stored{$body_id} = $entry && $entry->{resources} || {};
+  }
+  my $flows = 0;
+  for my $type (@ranked) {
+    last if $flows >= 5;
+    my @bodies = grep { !$excluded{$_} } keys %{$prod->{$type}};
+    next unless @bodies >= 2;
+    my ($source) = sort { ($net->{$b}{$type} || 0) <=> ($net->{$a}{$type} || 0) } @bodies;
+    my ($target) = sort { ($net->{$a}{$type} || 0) <=> ($net->{$b}{$type} || 0) } @bodies;
+    next unless defined($source) && defined($target) && $source != $target;
+    my $source_net = $net->{$source}{$type} || 0;
+    my $target_net = $net->{$target}{$type} || 0;
+    next unless $source_net > 0;
+    my $delta = $source_net - $target_net;
+    next unless $delta > 0;
+    my $tstatus = $client->estimated_body_status($target);
+    my $cat = category_for_resource($type) or next;
+    next if $tstatus && ($tstatus->{$cat . '_stored'} || 0) > 0.9 * ($tstatus->{$cat . '_capacity'} || 0);
+    next if $has_flow{$type}{"$target>$source"};
+    next if $has_flow{$type}{"$source>$target"};
+    my ($existing) = find_chain_in_view($views->{$source} || {supply_chains => []}, $target, $type);
+    next if $existing && ($registry->{chains}{$existing->{id}} || {})->{purpose} eq 'mission';
+    my $rate = max(1, int($delta / 2) + (($delta % 2) ? 1 : 0));
+    my $view = $views->{$source} || { supply_chains => [], max_supply_chains => 15 };
+    if (@{$view->{supply_chains} || []} >= ($view->{max_supply_chains} || 15)) {
+      my $freed = recycle_balance_chain($source, $view);
+      next unless $freed;
+      $view = $freed;
+      $views->{$source} = $view;
+    }
+    my $result = eval {
+      $client->create_supply_chain($source, $target, $type, $rate, 'balance', []);
+    };
+    if (my $e = Exception::Class->caught('LacunaRPCException')) {
+      emit("balancing flow for $type failed: " . $e->error, "chain");
+      next;
+    }
+    die $@ if $@;
+    next unless $result;
+    $views->{$source} = $result;
+    $has_flow{$type}{"$source>$target"} = 1;
+    $flows++;
+    emit("balanced $type: " . body_label($source) . " -> " . body_label($target)
+         . " at $rate/h (delta $delta/h)", "chain");
+    my $capacity_view = ensure_chain_capacity($source, $result);
+    $views->{$source} = $capacity_view;
+  }
+  return $flows;
 }
 
 sub run {
