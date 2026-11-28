@@ -22,7 +22,8 @@ our ($noaction, $quiet, $missions_dir, $debug, $copies_goal, $copies_keep, $list
      $current_body_name, $server_mission_dir, $server_lib_dir, $prioritized_specs,
      @ore_types, @food_types,
      %buildings_for, %mc_for, %trade_for, %transporter_for, %ports_for, %yards_for,
-     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded);
+     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded,
+     %food_production_classes);
 
 $noaction = 1;
 $quiet    = 1;
@@ -1306,6 +1307,11 @@ sub chain_state_client {
           percent_transferred => $state->{percent}, stalled => 0,
         };
         push @{$state->{chains}}, $chain;
+        $state->{registry}{$chain->{id}} = {
+          purpose => $purpose // 'balance', body_id => $body_id,
+          target_id => $target_id, resource => $resource,
+          missions => $missions || [],
+        };
         push @created, [ $body_id, $target_id, $resource, $rate, $purpose, $missions ];
         return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
       },
@@ -1338,9 +1344,18 @@ sub chain_state_client {
         my ($self, $body_id) = @_;
         return { resources => $args{stored}{$body_id} || {}, _fetched => time() };
       },
-      estimated_body_status => { ore_stored => 1000000, food_stored => 1000000,
-                                 water_stored => 1000000, energy_stored => 1000000,
-                                 waste_stored => 1000000 },
+      estimated_body_status => sub {
+        my ($self, $body_id) = @_;
+        return $args{status}{$body_id}
+            || { ore_stored => 1000000, food_stored => 1000000,
+                 water_stored => 1000000, energy_stored => 1000000,
+                 waste_stored => 1000000 };
+      },
+      body_buildings => sub {
+        my ($self, $body_id) = @_;
+        return $args{buildings}{$body_id} if $args{buildings}{$body_id};
+        return { buildings => {}, status => { body => { id => $body_id } } };
+      },
     },
   );
   return ($client, $state, \@created);
@@ -1539,6 +1554,182 @@ subtest 'record-only missions on excluded anchors' => sub {
   %ports_for = %{$saved->{ports}};
   $missions_dir = $saved->{dir};
   $noaction = $saved_noaction;
+};
+
+subtest 'food production parsing' => sub {
+  plan tests => 6;
+  my $saved_lib = $server_lib_dir;
+  my $saved_classes = { %food_production_classes };
+  $server_lib_dir = tempdir(CLEANUP => 1);
+  %food_production_classes = ();
+  my $food_dir = File::Spec->catfile($server_lib_dir, 'Lacuna', 'DB', 'Result', 'Building', 'Food');
+  make_path($food_dir);
+  open(my $fh, '>', File::Spec->catfile($food_dir, 'FakeFarm.pm')) or die $!;
+  print {$fh} <<"END";
+use constant name => 'Fake Farm';
+use constant prod_rate => FAST;
+use constant fakebean_production => 30;
+push \@{\$foods}, qw(fakebean);
+END
+  close $fh;
+  open($fh, '>', File::Spec->catfile($food_dir, 'FakeBase.pm')) or die $!;
+  print {$fh} <<"END";
+use constant name => 'Fake Base';
+use constant fakecorn_production => 28;
+push \@{\$foods}, qw(fakecorn);
+END
+  close $fh;
+
+  @food_types = qw(fakebean fakecorn);
+  my %classes = food_production_classes();
+  is($classes{'Fake Farm'}{prod_rate}, 1.45, 'symbolic prod_rate resolved');
+  is($classes{'Fake Farm'}{types}{fakebean}, 30, 'production constant parsed');
+  is($classes{'Fake Base'}{prod_rate}, 1.40, 'inherited Building prod_rate defaulted');
+  is($classes{'Fake Base'}{types}{fakecorn}, 28, 'base class production parsed');
+  is(scalar(keys %classes), 2, 'both fake classes');
+
+  $server_lib_dir = $saved_lib;
+  %food_production_classes = ();
+  @food_types = ();
+  load_resource_types();
+  %classes = food_production_classes();
+  ok($classes{'Algae Cropper'}{types}{algae} == 23 && $classes{'Dairy Farm'}{prod_rate} == 1.45,
+     'real clone parses with overrides and defaults');
+  %food_production_classes = %$saved_classes;
+};
+
+subtest 'balance rate formulas' => sub {
+  plan tests => 7;
+  my $saved = { excluded => { %excluded }, classes => { %food_production_classes } };
+  %excluded = ();
+  %food_production_classes = ();
+  my ($client2, $state) = chain_state_client(
+    status => {
+      10 => { water_hour => 100, ore_hour => 500, food_hour => 644,
+              ore => { gold => 100, bauxite => 300 } },
+    },
+  );
+  $client = $client2;
+
+  is(balance_rate(10, 'water'), 100, 'water rate direct from status');
+  is(balance_rate(10, 'waste'), 0, 'zero production floors at zero');
+
+  my ($client3, $state3) = chain_state_client(
+    status => { 11 => { ore_hour => 500, ore => { gold => 100, bauxite => 300 } } },
+  );
+  $client3->{responses}{view_excavators} = { excavators => [
+    { body => { ore => { gold => 50 }, subtype => 'p32' } },
+    { body => { ore => { gold => 1, bauxite => 1 }, subtype => 'p33' } },
+  ] };
+  $client = $client3;
+  is(balance_rate(11, 'gold'), 643, 'ore density split plus excavator streams with p33 flattening');
+  is(balance_rate(11, 'bauxite'), 843, 'bauxite gets its density share plus p33 stream');
+  is(balance_rate(11, 'water'), 0, 'missing water production is zero');
+
+  my ($client4, $state4) = chain_state_client(
+    status => { 12 => { food_hour => 644 } },
+    buildings => { 12 => { buildings => {
+      900 => { name => 'Algae Cropper', level => 2 },
+      901 => { name => 'Algae Cropper', level => 1 },
+    } } },
+  );
+  $client = $client4;
+  is(balance_rate(12, 'algae'), 644, 'food rates fitted to the food_hour total');
+  is(balance_rate(12, 'wheat'), 0, 'unproduced food is zero');
+
+  %excluded = %{$saved->{excluded}};
+  %food_production_classes = %{$saved->{classes}};
+};
+
+subtest 'chain lifecycle: reconcile, restore, shed' => sub {
+  plan tests => 10;
+  my $saved_noaction = $noaction;
+  $noaction = 0;
+  my $saved = { dir => $missions_dir, excluded => { %excluded },
+                names => { %body_name }, specs => $prioritized_specs,
+                classes => { %food_production_classes }, ttl => $stored_ttl };
+  $missions_dir = tempdir(CLEANUP => 1);
+  $prioritized_specs = {};
+  %food_production_classes = ();
+  %body_name = (10 => 'Overlook', 20 => 'Secret', 21 => 'Noseeum');
+  %excluded = (21 => 1);
+
+  my $done = { id => 7, name => 'Done Mission', objectives => [], rewards => [],
+               description => 'x', max_university_level => 10, date_posted => 'y' };
+  my $rec = record_instance($missions_dir, $done, 10, 100);
+  $rec->{status} = 'completed';
+  write_json_file(record_path($missions_dir, $rec), $rec);
+  my $active = { id => 8, name => 'Active Mission', objectives => [], rewards => [],
+                 description => 'x', max_university_level => 10, date_posted => 'y' };
+  record_instance($missions_dir, $active, 10, 100);
+
+  my ($chain_client, $state) = chain_state_client(
+    status => { 10 => { ore_hour => 400, ore => { gold => 1000 },
+                        ore_stored => 500, ore_capacity => 100000 },
+                20 => { ore_stored => 50000, ore_capacity => 100000 } },
+    stored => { 10 => { gold => 950 } },
+  );
+  $client = $chain_client;
+  push @{$state->{chains}},
+    { id => 1, body => { id => 20 }, resource_type => 'gold', resource_hour => 500,
+      percent_transferred => 100, stalled => 0 },
+    { id => 2, body => { id => 20 }, resource_type => 'water', resource_hour => 30,
+      percent_transferred => 100, stalled => 0 },
+    { id => 3, body => { id => 21 }, resource_type => 'gold', resource_hour => 10,
+      percent_transferred => 100, stalled => 0 };
+  $state->{registry}{1} = { purpose => 'mission', body_id => 10, target_id => 20,
+                            resource => 'gold', missions => [7] };
+  $state->{registry}{2} = { purpose => 'mission', body_id => 10, target_id => 20,
+                            resource => 'water', missions => [8] };
+  %trade_for = (10 => 502 );
+  my $views = manage_chains([10, 20, 21]);
+
+  is($state->{registry}{3}{purpose}, 'balance', 'unregistered chain adopted');
+  is(scalar(grep { $_->{id} == 3 } @{$state->{chains}}), 0,
+     'chain to an excluded target deleted');
+  my ($gold) = grep { $_->{id} == 1 } @{$state->{chains}};
+  is($gold->{resource_hour}, 400, 'completed mission chain restored to balance rate');
+  my ($water) = grep { $_->{id} == 2 } @{$state->{chains}};
+  is($water->{resource_hour}, 30, 'active mission chain untouched');
+
+  my ($sheddable, $state2) = chain_state_client(
+    status => {
+      10 => { ore_stored => 9500, ore_capacity => 10000, ore_hour => 0,
+              ore => { gold => 1000 } },
+      20 => { ore_stored => 100, ore_capacity => 100000 },
+    },
+    stored => { 10 => { gold => 9000, bauxite => 500 } },
+  );
+  $client = $sheddable;
+  $state2->{registry} = {};
+  my $views2 = manage_chains([10, 20]);
+  my ($shed) = grep { ($_->{resource_type} || '') eq 'gold' } @{$state2->{chains}};
+  ok($shed, 'overfull body sheds its largest type');
+  is($shed->{body}{id}, 20, 'shed targets the body with most free capacity');
+  is($shed->{resource_hour}, 21, 'shed rate = ceil(excess/24h), min 1');
+  is($state2->{registry}{$shed->{id}}{purpose}, 'balance', 'shed chain registered as balance');
+  my ($bauxite) = grep { ($_->{resource_type} || '') eq 'bauxite' } @{$state2->{chains}};
+  is($bauxite, undef, 'second type not shed when the first covers the excess');
+
+  my ($balanced, $state3) = chain_state_client(
+    status => {
+      10 => { ore_stored => 100, ore_capacity => 100000, ore_hour => 120,
+              ore => { gold => 1000 } },
+      20 => { ore_stored => 100, ore_capacity => 100000, ore_hour => 0,
+              ore => { gold => 1000 } },
+    },
+  );
+  $client = $balanced;
+  $state3->{registry} = {};
+  manage_chains([10, 20]);
+  is(scalar @{$state3->{chains}}, 0,
+     'balanced bodies below 90 percent create no chains');
+
+  $noaction = $saved_noaction;
+  %excluded = %{$saved->{excluded}};
+  %body_name = ();
+  $missions_dir = $saved->{dir};
+  %food_production_classes = %{$saved->{classes}};
 };
 
 done_testing();

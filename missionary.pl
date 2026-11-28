@@ -43,6 +43,7 @@ our @ore_types;
 our @food_types;
 our %ships_by_body;
 our $prioritized_specs;
+our %food_production_classes;
 
 our $client;
 our $empire_name;
@@ -728,6 +729,7 @@ sub online_run {
                    && ($_->{rec}{status} || 'active') eq 'active' } @work;
   @todo = sort { $a->{rec}{priority} <=> $b->{rec}{priority} } @todo;
   fulfill_missions(\@todo, \%plan_lists);
+  manage_chains(\@body_ids);
 
   sst_sales($holdings, $listed, $trades_active, \%plan_lists) if $sst_body_id;
   summary($holdings);
@@ -2277,6 +2279,292 @@ sub summary {
                scalar(@records),
                join(", ", map { "$_ " . scalar @{$by_status{$_}} } sort keys %by_status),
                @outstanding ? join("", @outstanding) : 'none'));
+  return;
+}
+
+sub food_production_classes {
+  return %food_production_classes if %food_production_classes;
+  load_resource_types();
+  my %food_types = map { $_ => 1 } @food_types;
+  my %growth = (
+    SLUG => 1.30, SLOW => 1.35, MED => 1.40, FAST => 1.45, EXTREME => 1.50,
+    GROWTH => 1.40, GROWTH_N => 1.40, GROWTH_S => 1.35, GROWTH_F => 1.45,
+  );
+  my $dir = File::Spec->catfile($server_lib_dir, 'Lacuna', 'DB', 'Result', 'Building', 'Food');
+  return unless -d $dir;
+  for my $file (glob(File::Spec->catfile($dir, '*.pm'))) {
+    open(my $fh, '<', $file) or next;
+    my ($name, $prod_rate, %produces, %marked);
+    while (my $line = <$fh>) {
+      $name //= $1 if $line =~ /use constant name\s+=>\s*'([^']+)'/;
+      if ($line =~ /use constant prod_rate\s*=>\s*([A-Z_]+|\d+(?:\.\d+)?)/) {
+        $prod_rate = $1 =~ /^\d/ ? $1 + 0 : $growth{$1};
+      }
+      if ($line =~ /push\s+\@\{\$foods\},\s*qw\(([^)]*)\)/) {
+        for my $type (split ' ', $1) {
+          $marked{$type} = 1 if $food_types{$type};
+        }
+      }
+      if ($line =~ /use constant (\w+)_production\s*=>\s*([\d.]+)/) {
+        $produces{$1} = $2 + 0 if $food_types{$1};
+      }
+    }
+    close $fh;
+    next unless $name;
+    $prod_rate //= 1.40;
+    my @types = grep { $marked{$_} && defined $produces{$_} } keys %marked;
+    my %rates = map { $_ => $produces{$_} } @types;
+    $food_production_classes{$name} = { prod_rate => $prod_rate, types => \%rates }
+      if %rates;
+  }
+  return %food_production_classes;
+}
+
+sub food_type_rate {
+  my ($body_id, $resource) = @_;
+  my %classes = food_production_classes();
+  return 0 unless %classes;
+  my $buildings = eval { $client->body_buildings($body_id) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return 0;
+  }
+  die $@ if $@;
+  return 0 unless $buildings;
+  my (%computed, $total);
+  for my $building (values %{$buildings->{buildings} || {}}) {
+    my $info = $classes{$building->{name}} || next;
+    my $level = $building->{level} || next;
+    next unless $level > 0;
+    my $scale = $info->{prod_rate} ** ($level - 1);
+    for my $type (keys %{$info->{types}}) {
+      my $rate = $info->{types}{$type} * $scale;
+      $computed{$type} += $rate;
+      $total += $rate;
+    }
+  }
+  return 0 unless $total > 0;
+  my $status = $client->estimated_body_status($body_id);
+  my $food_hour = ($status && $status->{food_hour}) || 0;
+  my $factor = $food_hour > 0 ? $food_hour / $total : 1;
+  return int($computed{$resource} * $factor);
+}
+
+sub excavator_rates {
+  my $body_id = shift;
+  my $result = eval { $client->view_excavators($body_id) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return {};
+  }
+  die $@ if $@;
+  return {} unless $result;
+  my %rates;
+  for my $exc (@{$result->{excavators} || []}) {
+    my $ore = $exc->{body}{ore} or next;
+    if (($exc->{body}{subtype} || '') eq 'p33') {
+      $ore = { map { $_ => 468.6 } keys %$ore };
+    }
+    $rates{$_} += $ore->{$_} for keys %$ore;
+  }
+  return \%rates;
+}
+
+sub balance_rate {
+  my ($body_id, $resource) = @_;
+  return 0 if $excluded{$body_id};
+  my $status = $client->estimated_body_status($body_id);
+  $status = eval { $client->body_status($body_id) } unless $status;
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    return 0;
+  }
+  die $@ if $@;
+  return 0 unless $status;
+  if ($resource eq 'water' || $resource eq 'energy' || $resource eq 'waste') {
+    my $key = $resource eq 'water' ? 'water_hour' : $resource eq 'energy' ? 'energy_hour' : 'waste_hour';
+    return max(0, int($status->{$key} || 0));
+  }
+  load_resource_types();
+  if (grep { $_ eq $resource } @ore_types) {
+    my $densities = $status->{ore} || {};
+    my $total = sum(values %$densities);
+    return 0 unless $total && $total > 0;
+    my $domestic = ($densities->{$resource} || 0) * ($status->{ore_hour} || 0) / $total;
+    my $excav = excavator_rates($body_id)->{$resource} || 0;
+    return max(0, int($domestic + $excav));
+  }
+  if (grep { $_ eq $resource } @food_types) {
+    return max(0, food_type_rate($body_id, $resource));
+  }
+  return 0;
+}
+
+sub category_for_resource {
+  my $resource = shift;
+  return 'water'  if $resource eq 'water';
+  return 'energy' if $resource eq 'energy';
+  return 'waste'  if $resource eq 'waste';
+  load_resource_types();
+  return 'ore'  if grep { $_ eq $resource } @ore_types;
+  return 'food' if grep { $_ eq $resource } @food_types;
+  return;
+}
+
+sub best_shed_target {
+  my ($body_ids, $category, $skip_id) = @_;
+  my ($best, $best_free);
+  for my $body_id (@$body_ids) {
+    next if $body_id == $skip_id || $excluded{$body_id};
+    my $status = $client->estimated_body_status($body_id);
+    next unless $status;
+    my $cap = $status->{$category . '_capacity'} || 0;
+    my $stored = $status->{$category . '_stored'} || 0;
+    my $free = $cap - $stored;
+    next unless $free > 0;
+    if (!defined($best_free) || $free > $best_free) {
+      $best = $body_id;
+      $best_free = $free;
+    }
+  }
+  return $best;
+}
+
+sub manage_chains {
+  my $body_ids = shift;
+  my %views;
+  my $registry = $client->trade_chain_registry();
+  my %seen_ids;
+  for my $body_id (@$body_ids) {
+    next if $excluded{$body_id};
+    next unless $trade_for{$body_id};
+    my $view = $client->supply_chains($body_id) or next;
+    $views{$body_id} = $view;
+    my @adopted;
+    for my $chain (@{$view->{supply_chains} || []}) {
+      $seen_ids{$chain->{id}} = 1;
+      my $reg = $registry->{chains}{$chain->{id}};
+      if (!$reg) {
+        $reg = $client->trade_chain_register($chain->{id}, purpose => 'balance',
+          body_id => $body_id, target_id => $chain->{body}{id},
+          resource => $chain->{resource_type});
+        push @adopted, $chain->{id};
+      }
+      if ($excluded{$chain->{body}{id}}) {
+        emit("deleting adopted chain to excluded body " . body_label($chain->{body}{id}),
+             "chain");
+        $client->delete_supply_chain($body_id, $chain->{id});
+        $seen_ids{$chain->{id}} = 0;
+        next;
+      }
+    }
+    emit("adopted " . scalar(@adopted) . " unregistered chain(s) on " . body_label($body_id))
+      if @adopted;
+  }
+  for my $chain_id (keys %{$registry->{chains} || {}}) {
+    next if $seen_ids{$chain_id};
+    $client->trade_chain_forget($chain_id);
+  }
+  restore_balance_chains($body_ids, \%views);
+  shed_overfull_bodies($body_ids, \%views);
+  return \%views;
+}
+
+sub chain_missions_done {
+  my ($reg) = @_;
+  return 1 unless $reg->{purpose} && $reg->{purpose} eq 'mission';
+  return 1 unless $reg->{missions} && @{$reg->{missions}};
+  my @records = all_records($missions_dir);
+  my %status = map { ($_->{id} // -1) => ($_->{status} || 'active') } @records;
+  for my $mission_id (@{$reg->{missions}}) {
+    my $st = $status{$mission_id} // 'active';
+    return 0 if $st eq 'active';
+  }
+  return 1;
+}
+
+sub restore_balance_chains {
+  my ($body_ids, $views) = @_;
+  my $registry = $client->trade_chain_registry();
+  for my $body_id (@$body_ids) {
+    my $view = $views->{$body_id} or next;
+    for my $chain (@{$view->{supply_chains} || []}) {
+      my $reg = $registry->{chains}{$chain->{id}} or next;
+      next unless chain_missions_done($reg);
+      next if ($chain->{resource_type} || '') eq '';
+      my $rate = balance_rate($body_id, $chain->{resource_type});
+      next if ($chain->{resource_hour} || 0) == $rate;
+      my $result = eval {
+        $client->update_supply_chain($body_id, $chain->{id}, resource_hour => $rate);
+      };
+      if (my $e = Exception::Class->caught('LacunaRPCException')) {
+        emit("balance restore on chain $chain->{id} failed: " . $e->error, "chain");
+        next;
+      }
+      die $@ if $@;
+      emit("restored chain $chain->{id} ($chain->{resource_type}) on "
+           . body_label($body_id) . " to balance rate $rate/h", "chain");
+    }
+  }
+  return;
+}
+
+sub shed_overfull_bodies {
+  my ($body_ids, $views) = @_;
+  for my $body_id (@$body_ids) {
+    next unless $views->{$body_id};
+    my $status = $client->estimated_body_status($body_id);
+    next unless $status;
+    for my $category (qw(ore food water energy waste)) {
+      my $cap = $status->{$category . '_capacity'} || 0;
+      my $stored = $status->{$category . '_stored'} || 0;
+      next unless $cap > 0 && $stored > 0.9 * $cap;
+      my $excess = $stored - 0.9 * $cap;
+      my $stored_entry = $client->trade_stored_resources($body_id, stale => $stored_ttl * 60);
+      my $resources = $stored_entry && $stored_entry->{resources} || {};
+      my @types = grep { (category_for_resource($_) || '') eq $category }
+                  sort { ($resources->{$b} || 0) <=> ($resources->{$a} || 0) }
+                  keys %$resources;
+      my $target = best_shed_target($body_ids, $category, $body_id) or next;
+      for my $type (@types) {
+        last if $excess <= 0;
+        my $have = $resources->{$type} || 0;
+        next unless $have > 0;
+        my $share = min($have, $excess);
+        my $rate = max(1, int($share / 24) + (($share % 24) ? 1 : 0));
+        my ($chain) = find_chain_in_view($views->{$body_id}, $target, $type);
+        my $reg = $chain ? $client->trade_chain_registry()->{chains}{$chain->{id}} : undef;
+        if ($chain && $reg && $reg->{purpose} eq 'mission') {
+          $excess -= min($share, $have);
+          next;
+        }
+        if ($chain) {
+          if (($chain->{resource_hour} || 0) < $rate) {
+            my $result = $client->update_supply_chain($body_id, $chain->{id},
+                                                      resource_hour => $rate);
+            $views->{$body_id} = $result if $result;
+            emit("raised shed chain for $type from " . body_label($body_id)
+                 . " to $rate/h", "chain");
+          }
+        }
+        else {
+          my $result = eval {
+            $client->create_supply_chain($body_id, $target, $type, $rate,
+                                        'balance', []);
+          };
+          if (my $e = Exception::Class->caught('LacunaRPCException')) {
+            emit_debug("shed chain create failed: " . $e->error);
+            last;
+          }
+          die $@ if $@;
+          next unless $result;
+          $views->{$body_id} = $result;
+          emit("created shed chain for $type from " . body_label($body_id)
+               . " to " . body_label($target) . " at $rate/h", "chain");
+        }
+        $excess -= $share;
+      }
+      emit(body_label($body_id) . " is over 90% $category capacity; shedding",
+           "chain") if $excess > 0;
+    }
+  }
   return;
 }
 
