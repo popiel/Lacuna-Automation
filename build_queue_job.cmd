@@ -3,9 +3,9 @@ cd /d C:\Users\tapop\Documents\src\Lacuna-Automation
 if not exist logs mkdir logs
 set PATH=C:\Strawberry\c\bin;%PATH%
 
-C:\Strawberry\perl\bin\perl.exe build_queue.pl --body=Noseeum >> "logs\build_queue.log" 2>&1
-C:\Strawberry\perl\bin\perl.exe build_queue.pl --body=Overlook >> "logs\build_queue.log" 2>&1
 C:\Strawberry\perl\bin\perl.exe build_queue.pl --body=Confidence >> "logs\build_queue.log" 2>&1
+C:\Strawberry\perl\bin\perl.exe build_queue.pl --body=Friendly >> "logs\build_queue.log" 2>&1
+C:\Strawberry\perl\bin\perl.exe build_queue.pl --body=Overlook >> "logs\build_queue.log" 2>&1
 C:\Strawberry\perl\bin\perl.exe build_queue.pl --body=Secret >> "logs\build_queue.log" 2>&1
 
 for /f "tokens=1-2 delims=:.," %%a in ("%time%") do set HH=%%a&set MM=%%b
@@ -16,18 +16,18 @@ REM (e.g. " 5" -> 105 %% 100 = 5) don't wrap around to match two-digit hours.
 set /a HHN=100%HH% %% 100
 if %MMN% LSS 5 (
   C:\Strawberry\perl\bin\perl.exe probe_hunter.pl --zone "2|-3" --zone "3|-3" --body Overlook --body Noseeum >> "logs\probe_hunter.log" 2>&1
-    C:\Strawberry\perl\bin\perl.exe missionary.pl --exclude-body Noseeum >> "logs\missionary.log" 2>&1
+    REM C:\Strawberry\perl\bin\perl.exe missionary.pl --exclude-body Noseeum >> "logs\missionary.log" 2>&1
   echo ======== trashman started %date% %time% >> "logs\trashman.log"
-  C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Noseeum --time=55m >> "logs\trashman.log" 2>&1
-  C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Overlook --time=55m >> "logs\trashman.log" 2>&1
   C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Confidence --time=55m >> "logs\trashman.log" 2>&1
+  C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Firendly --time=55m >> "logs\trashman.log" 2>&1
+  C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Overlook --time=55m >> "logs\trashman.log" 2>&1
   C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Secret --time=55m >> "logs\trashman.log" 2>&1
 )
 
 if %MMN% GEQ 30 (
   if %MMN% LSS 35 (
     C:\Strawberry\perl\bin\perl.exe probe_hunter.pl --zone "2|-3" --zone "3|-3" --body Overlook --body Noseeum >> "logs\probe_hunter.log" 2>&1
-  C:\Strawberry\perl\bin\perl.exe missionary.pl --exclude-body Noseeum >> "logs\missionary.log" 2>&1
+    REM C:\Strawberry\perl\bin\perl.exe missionary.pl --exclude-body Noseeum >> "logs\missionary.log" 2>&1
   )
 )
 
