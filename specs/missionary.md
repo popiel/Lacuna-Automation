@@ -11,19 +11,20 @@ and liquidate the surplus:
   data only; the local `../lacuna_server` mission files are background, never
   authoritative - the live server may have additional missions).
 - Complete LCOT missions and missions whose rewards are usable for LCOT
-  missions: send ships to the exact named star/body targets, haul resources
-  between colonies via **supply chains**, push glyph/plan cargo, redistribute
-  docked ships, report blockers.
+  missions: send ships to the exact named star/body targets, push glyph/plan
+  cargo, redistribute docked ships, report blockers.
+- Never haul resources between colonies: resource shortfalls are measured
+  against the anchor's stored snapshot and reported in one aggregated line;
+  the sole make-up is SST 1:1 transmutation, **disabled by default** and
+  enabled only by an explicit `--transmute N` (see "Key decisions").
 - Skip only missions that are completely useless.
 - Accumulate at least 9 copies of each LCOT plan letter (A-I); offer copies
   beyond 6 for sale on the Subspace Transporter (SST) market at 20 essentia
   each.
-- Keep empire resource accumulation even: build an in-memory model of the
-  desired supply chains every run (mission hauls plus one balance flow per
-  resource type, largest-surplus to largest-deficit), then reconcile it
-  against the existing chains in one bounded pass at the end of the run -
-  at most 10 chain mutations, update-in-place whenever the target already
-  matches.
+- Supply chain management (mission haul chains, empire balancing,
+  end-of-run reconciliation) is **no longer part of missionary.pl**: it is
+  specified separately in `specs/cargomaster.md` and builds on the
+  supply-chain support kept in `Client.pm`.
 
 ## Key decisions
 
@@ -98,81 +99,36 @@ and liquidate the surplus:
   type plus exact target, valid 30 days, and never consumed - probe_hunter
   traffic often satisfies star objectives already. The client cannot query
   the counter; it sends, records the ETA, and lets `complete_mission` rule.
-- Cross-colony **resource** hauling (ores, foods, water, energy, waste) uses
-  **supply chains**, not one-shot trade pushes: per (source body -> anchor,
-  resource type) a chain ships `resource_hour` continuously at no per-trip
-  RPC. Mission chains are sized to close the shortfall before the posting
-  expires: `rate = ceil(shortfall / hours-until-expiry)`, at least 1/hour.
-  **No chain is mutated during fulfillment.** Every mission shortfall is
-  recorded into an in-memory **desired set** (`%desired_chains`, keyed
-  `source|target|resource`, rates summed per key, purpose `mission`), and
-  all chain RPC happens once, in the end-of-run reconciliation (below).
-  Glyph and plan cargo still travels by `trade_push` (chains cannot carry
-  them). `transporter/push_items` remains unusable (2 essentia, transporter
-  at both ends); Confidence's transporter is only for frugal 1:1
-  transmutation (`trade_one_for_one`, 3 essentia) when no source body can
-  be found at all, capped per run and gated by an essentia floor.
-- **Empire balancing runs every run and feeds the same desired set**: the
-  old 4x-daily mutation pass is gone. Each run computes per-body net
-  generation per type (foods precisely from buildings - clone food-building
-  production constants x cached levels, scaled to match the cached
-  `food_hour` category total to absorb affinity/efficiency; ores exactly
-  from the cached body status (`per-type = density[type] x ore_hour /
-  sum(densities)`, the server's own formula) plus active excavator streams
-  (`view_excavators`); water/energy/waste directly from `*_hour` - all
-  adjusted by existing chain flows, in/out rates x percent), then adds a
-  desired chain (purpose `balance`) from the largest-surplus body to the
-  largest-deficit body at `rate = max(1, int(delta / 2))` per resource
-  type, skipping targets above 90% of that category's storage and keys a
-  mission desired chain already occupies. Keeping stocks even across the
-  empire long-term makes fulfilling future missions immediately from
-  stocks on hand more likely.
-- **End-of-run reconciliation** (`reconcile_chains`, every run, after
-  fulfillment): fetch each source's cached `view_supply_chains` (which
-  carries `max_supply_chains` = Trade Ministry effective level x 3), then
-  compare the desired set against the existing chains:
-  1. Candidate list: for each desired chain, the **absolute target
-     value** is its summed rate; the **percent change** is
-     `abs(rate - current) / current x 100` against the matching existing
-     chain's `resource_hour` (`100` when no existing chain - new chains
-     always qualify).
-  2. **Desired List**: per source, keep only the N largest absolute-value
-     (rate) chains, N = `max_supply_chains` from that source's view.
-  3. Discard any chain with less than 10% change.
-  4. **Action List**: sort the remainder by percent change, keep the top
-     10. At most 10 chain mutations happen per run (worst case, all 10 are
-     delete+create pairs = 20 RPCs; same-target changes are a single
-     update RPC).
-  5. Apply each action: an existing chain for the source/target/resource
-     is `update_supply_chain`-ed in place (targets are immutable on the
-     server - `update_supply_chain` accepts only `resource_type` and
-     `resource_hour`, no `target_id`, verified in the clone's
-     `RPC/Building/Trade.pm`); a new chain is created if the source holds
-     fewer than `max_supply_chains` existing chains; otherwise a
-     replacement is chosen from that source's existing chains whose
-     (target, resource) is NOT in the Desired List - prioritizing chains
-     carrying the same resource, then the highest `resource_hour` - and
-     updated in place when its target already matches the new chain's
-     target, else deleted and recreated with the new target/resource/rate.
-     Views are tracked locally across the pass so slot counts stay
-     accurate without re-fetch RPCs.
-- **Duty ships are never managed by the script.** No
-  `add_fleet_to_supply_duty`/`remove_supply_fleet` calls, no
-  percent-transferred loops, no balance-rate trimming for capacity: staffing
-  chains is the operator's responsibility. `percent_transferred` below 100
-  simply means a chain moves slower than its rate until more/bigger duty
-  ships are parked on the source.
-- Chains the desired set no longer mentions are left alone (rates and all)
-  unless picked as a replacement candidate; there is no separate
-  restore-to-balance-rate, shedding, or registry-adoption pass. The
-  persistent `trade_chain_registry` (Client misc cache) still records a
-  purpose (`mission` or `balance`, mission ids now empty) for every chain
-  the Client wrappers create, purely for observability.
+- Cross-colony **resource** hauling (ores, foods, water, energy, waste) is
+  gone entirely - no chains, no one-shot trade pushes. A mission anchor
+  short a resource reports the shortfall and waits for the anchor's own
+  production (or the operator, via the design in
+  `specs/cargomaster.md`). The sole in-script make-up is **1:1
+  transmutation** on the SST anchor's transporter
+  (`transporter/trade_one_for_one`, 3 essentia per use): opt-in via
+  `--transmute N` (default 0 = **disabled**; the scheduled
+  `build_queue_job.cmd` invocations never pass it), capped at N uses per
+  run and gated by the essentia floor. It is also gated on being the
+  **last remaining gap**: the non-resource kinds (fleet movements, ships,
+  glyphs, plans, happiness, essentia) are evaluated first, and no swap is
+  attempted when any of them has a hard shortfall (a fleet-movement ship
+  missing everywhere, happiness or essentia short, ships still short after
+  transfers, glyphs or plans with no source body) - never spend essentia
+  on a mission that cannot complete anyway. In-flight logistics (sent
+  ships, pushes, transfers awaiting ETAs) do not gate it, and resource
+  shortfalls do not gate each other (a second short resource may close
+  via accumulation or a later run's cap). Glyph and plan cargo still
+  travels by `trade_push`; `transporter/push_items` remains unusable
+  (2 essentia, transporter at both ends).
+- **All remaining shortfalls for a mission are reported in a single
+  line** - one `blocker`-tagged emit (`<name>: short <item, item, ...>`)
+  and one blocker action carrying the same list - instead of one line per
+  resource or per kind. The mission stays pending; completion is
+  attempted only when nothing is short.
 - **Excluded bodies** (`--exclude-body Name`, repeatable; currently
-  Noseeum, being abandoned) are logistics-invisible: no chains from or to
-  them, no trade pushes, no ship transfers to them, no sends from them,
-  no duty ships from their docks, no desired-set entries on either side,
-  and no balance flows through them. Their Mission Command still
+  Noseeum, being abandoned) are logistics-invisible: no trade pushes, no
+  ship transfers to them, no sends from them, and no transmutation for
+  their missions. Their Mission Command still
   vends and records - but their missions are record-only (fulfillment and
   completion are skipped with a `anchor excluded (abandoning)` blocker,
   since a completion there would strand the reward on a dying planet).
@@ -252,35 +208,6 @@ and liquidate the surplus:
   Buyers pay ask+1; the seller receives the ask.
 - `transporter/trade_one_for_one(session, building_id, have, want, qty)`
   swaps resources 1:1 (3 essentia).
-- **Supply chains** (verified in `Trade.pm`, `SupplyChain.pm`,
-  `Planet.pm`): a chain is one row - source body + Trade Ministry, target
-  body, a single `resource_type` (any food/ore type or water/waste/
-  energy), and `resource_hour`. Nothing flies: the chain shifts hourly
-  production by `resource_hour x percent x efficiency` on both ends at
-  every planet tick (pro-rated by elapsed hours; ticks also advance
-  lazily on RPC access). Targets must be own colonies (or alliance
-  stations); not self; targets are immutable (redirect = delete +
-  recreate). Chain slots: `Trade Ministry effective_level x 3` per source.
-  `percent_transferred` is one shared figure for all chains from a body:
-  `sum(hold x speed of duty ships) / sum(2 x distance x resource_hour)`
-  x 100 - duty ships are pooled (task `Supply Chain`, docked in place,
-  never fly), so ship capacity serves every chain on that body at once.
-  A dry source stalls the chain (flag `stalled`, auto-resume). Mutations:
-  `create_supply_chain(trade_id, target_id, resource_type, resource_hour)`,
-  `update_supply_chain(trade_id, chain_id, resource_type?, resource_hour?)`,
-  `delete_supply_chain(trade_id, chain_id)`, all returning the fresh
-  `view_supply_chains` payload; `add_fleet_to_supply_duty` takes named
-  args only (`{building_id, fleet_id, quantity?}` - Client's session
-  prepend completes the key/value list) and requires a docked
-  `SHIP_TRADE_TYPES` ship (cargo_ship, smuggler_ship, freighter, dory,
-  barge, galleon, hulk, hulk_fast, hulk_huge) with hold space and
-  `berth_level <= body max_berth`; `remove_supply_fleet` returns ships
-  home when the last chain goes.
-- Per-type ore production is exactly
-  `density[type] x ore_hour / sum(densities)` (Planet.pm recalc), with the
-  per-body 20-type `ore` density map riding the cached body status; food
-  buildings produce `X_production x prod_rate^(level-1) x efficiency x
-  farming_bonus` per their clone class constants.
 - RPC limits: ~2500/day, 1010 on exceed. `Client::call` short-circuits on the
   cached `rpc_limit` flag; missionary treats a thrown 1010 as a clean exit.
 
@@ -333,7 +260,12 @@ Usage: `./run_perl.sh missionary.pl [--body Name] [--config file]
   snapshots.
 - `--quiet`: suppress routine output; errors still print.
 - `--config`: client config file, default `config.json`.
-- `--transmute`: max `trade_one_for_one` uses per run. Default 1.
+- `--transmute N`: enable up to N `trade_one_for_one` uses per run.
+  Default 0: **disabled**. The scheduled `build_queue_job.cmd` invocations
+  do not pass it, so scheduled runs never transmute; only an explicit
+  `--transmute N` (N >= 1) on a manual run does, and only when the
+  resource shortfall is the mission's last remaining gap (see "Key
+  decisions").
 - `--essentia-floor`: never transmute below this essentia. Default: 20,
   raised automatically to `max_objective_essentia + 10` over LCOT instances
   seen in the last 30 days (e.g. the 100-essentia LCOT mission keeps the
@@ -344,8 +276,8 @@ Usage: `./run_perl.sh missionary.pl [--body Name] [--config file]
 - `--stored-ttl`: minutes to trust cached stored-resource snapshots
   (`Client::trade_stored_resources`). Default 30.
 - `--exclude-body` / `-x`: repeatable. A body excluded from all logistics
-  (no chains to/from, no pushes to/from, no transfers to, no sends from,
-  no balancing flows; its missions are record-only). Currently used for
+  (no pushes to/from, no transfers to, no sends from; its missions are
+  record-only). Currently used for
   Noseeum, which is being abandoned; the scheduled invocations in
   `build_queue_job.cmd` pass `--exclude-body Noseeum` explicitly.
   Resolution warns and ignores names that no longer exist.
@@ -374,7 +306,8 @@ Usage: `./run_perl.sh missionary.pl [--body Name] [--config file]
   report bodies without one). Record per body: Mission Command (id, level),
   Trade Ministry, Subspace Transporter (id, level), Space Ports, Shipyards.
 - The body whose transporter exists is the SST anchor (currently
-  Confidence). Bodies without a Trade Ministry cannot be hauling sources.
+  Confidence). Bodies without a Trade Ministry cannot be trade-push
+  sources.
 
 ### 3. Vend and record
 
@@ -471,43 +404,50 @@ may be shipped there and a completion would strand the reward:
   `shipyard/get_buildable` (live) lists the type, emit a suggested
   `shipbuild <type>` queue line; otherwise note it as a mission/
   exchange-only type (e.g. snark, bleeder, placebo, seeker, supply pod
-  classes).
-- Essentia: compare `empire_status` essentia. Cannot be fabricated; report
-  shortfalls as blockers (the floor protects mission-critical balances).
+  classes). A missing fleet-movement ship is a hard blocker for
+  transmutation (below).
 - Happiness: compare the anchor body's happiness (current or
-  `estimated_body_status`). Cannot be hauled; report shortfalls, keep the
-  mission.
-- Resources: compare anchor body stores (`Client::trade_stored_resources`).
-  For each shortfall, choose a source body with surplus (cached snapshot
-  plus the zero-RPC aggregate gate; excluded bodies are never sources) and
-  **record a desired chain** (source -> anchor, this resource) into
-  `%desired_chains` at `rate = ceil(shortfall / max(1, hours until the
-  posting's optimistic expiry first_seen + 72h))`; duplicate keys sum their
-  rates. No chain RPC happens here - creation/update is deferred to the
-  end-of-run reconciliation (7b), so the mission stays pending and
-  completes on a later run once the chain has actually delivered. Record
-  `{action => 'chain', from, to, resource, rate, result => 'planned'}`.
-  Only when no eligible source exists at all and the anchor holds a
-  surplus of another resource: one
-  `transporter/trade_one_for_one` on the SST anchor's transporter,
-  within `--transmute` and the essentia floor; the successful swap is
-  applied to the stored snapshot via `Client::trade_stored_delta`.
-  Glyph and plan shortfalls still travel by `trade_push` haulers (below).
+  `estimated_body_status`). Cannot be hauled; a shortfall is a hard
+  blocker for transmutation and lands in the aggregated line (below).
+- Essentia: compare `empire_status` essentia. Cannot be fabricated; a
+  shortfall is a hard blocker for transmutation and lands in the
+  aggregated line (the floor also keeps any swap from ever spending
+  below mission-critical balances).
 - Docked-ship objectives: count anchor-body docked ships meeting the stat
   minimums (`port_all_ships`); check free port slots (2 x sum of port
   levels). Shortfall -> transfer qualifying docked ships from other
   colonies (`send_ship(id, { body_id => anchor_id })`), slot permitting
   and never from or to excluded bodies; record ETAs (ships must be docked
-  at completion). Still short -> report with buildability note as above.
+  at completion). Still short -> hard blocker for transmutation, entry in
+  the aggregated line, plus the live buildability note as above.
   Once the count is satisfied, run the protective-renaming pass (7a) so
   the hand-in cannot consume better ships than the mission needs.
 - Glyphs: `glyph_list(anchor)` per type; shortfall -> push glyph cargo from
   a colony holding them (`trade_push`, hauler from the cached ship lists,
   biggest docked CargoExchange-capable hold, never to/from an excluded
-  body); otherwise report (glyph assembly is out of scope).
+  body); no source body -> hard blocker for transmutation, entry in the
+  aggregated line (glyph assembly is out of scope).
 - Plans: `body_plans(anchor)`; shortfall -> push plan cargo from a colony
   holding a sufficient plan (`trade_push`, plan payload item by
-  `plan_type`, same hauler and exclusion rules); otherwise report.
+  `plan_type`, same hauler and exclusion rules); no source body -> hard
+  blocker for transmutation, entry in the aggregated line.
+- Resources (evaluated **last**, so every other kind's verdict is known):
+  compare anchor body stores (`Client::trade_stored_resources`) and
+  collect every shortfall - nothing is hauled, ever. Transmutation is the
+  sole make-up and runs here: `transporter/trade_one_for_one` on the SST
+  anchor's transporter, within the `--transmute` cap and the essentia
+  floor, **only when no hard shortfall was found above** - the gate. Each
+  successful swap is applied to the stored snapshot via
+  `Client::trade_stored_delta`; a transmuted mission stays pending and
+  completes on a later run. Whatever is still short is folded into the
+  aggregated line.
+- Shortfall reporting: a mission with any remaining shortfall emits
+  exactly **one** line - `<name>: short <item, item, ...>` under the
+  `blocker` tag - and records exactly one blocker action with the same
+  list: every still-short resource, ship spec, glyph type, plan class,
+  happiness, and essentia. In-flight logistics (sends, pushes, transfers
+  awaiting ETAs) are not shortfalls. The mission stays pending;
+  completion is attempted only when nothing is short.
 
 ### 7a. Protective ship renaming
 
@@ -570,49 +510,6 @@ Run before any completion attempt whose mission has ship objectives
 6. Renames are recorded as actions and cost one RPC each (a one-time cost
    per ship). `--noaction` simulates them in the local mirror only.
 
-### 7b. End-of-run chain reconciliation
-
-Runs every run, after fulfillment, on every non-excluded body with a Trade
-Ministry:
-
-1. **Views**: fetch each source's cached `view_supply_chains` (one read per
-   source; carries `max_supply_chains` = Trade Ministry effective level x 3).
-2. **Balance desired set**: compute per-body net generation per type -
-   foods from buildings (clone food-building constants x cached levels,
-   scaled to the cached `food_hour`), ores from
-   `density[type] x ore_hour / sum(densities)` plus excavator streams,
-   water/energy/waste from `*_hour`, minus outgoing and plus incoming
-   chain flows - and add one desired chain per resource type from the
-   largest-surplus body to the largest-deficit body at
-   `rate = max(1, int(delta / 2))`, skipping targets above 90% of that
-   category's storage and keys already holding a mission desired chain.
-3. **Candidate list**: for each desired chain, `current` is the matching
-   existing chain's `resource_hour` (0 if none) and
-   `pct = current == 0 ? 100 : abs(rate - current) / current x 100`.
-4. **Desired List**: per source, keep only the top `max_supply_chains`
-   candidates by rate.
-5. **Filter and cap**: discard `pct < 10`; sort the remainder by pct
-   descending and keep the top 10 - the **Action List**. At most 10 chain
-   mutations leave the script per run (a delete+create replacement counts
-   as 2 RPCs of those actions).
-6. **Apply**: per action - existing chain for the source/target/resource
-   -> `update_supply_chain` in place (1 RPC; the server takes only
-   `resource_type`/`resource_hour`, targets are immutable, verified in the
-   clone's `RPC/Building/Trade.pm`); source below its chain cap ->
-   `create_supply_chain` (1 RPC, registered with the action's purpose);
-   otherwise pick a replacement from that source's existing chains whose
-   (target, resource) is not in the Desired List - same resource first,
-   then highest `resource_hour` - update it in place if its target already
-   matches, else delete + recreate with the new target/resource/rate
-   (2 RPCs). Local view tracking keeps the slot counts fresh across the
-   pass without re-fetch RPCs.
-7. **Reporting**: each created/updated/replaced chain is emitted with its
-   resource, endpoints, rate, and purpose; `--noaction` prints the
-   would-do lines instead.
-
-Duty ships are never touched by the script; staffing chains (the
-`percent_transferred` figure) is the operator's responsibility.
-
 ### 8. Completion attempts
 
 - At most one `mission_complete` attempt per instance per run, only when
@@ -648,11 +545,10 @@ Duty ships are never touched by the script; staffing chains (the
 ### 10. Summary
 
 Emit per-mission status (vended/classified/skipped/completed/retired),
-sends with ETAs, chains (created/updated/replaced at reconciliation, with
-rates and purposes), glyph/plan pushes, renames, transmutations, listings,
-essentia spent, and open blockers. Errors never abort the whole
-run; a 1010 (daily RPC limit short-circuit from `Client::call`) exits
-cleanly.
+sends with ETAs, glyph/plan pushes, renames, transmutations (only when
+`--transmute` is passed), listings, essentia spent, and open blockers.
+Errors never abort the whole run; a 1010 (daily RPC limit short-circuit
+from `Client::call`) exits cleanly.
 
 ## Cache notes
 
@@ -697,23 +593,10 @@ budget re-querying them:
   hold space, biggest hold first); `trade/get_trade_ships` is never
   called, and excluded bodies are never sources or targets. A
   stale-list push failure is handled by the existing per-call error
-  recovery. **Supply-chain duty ships are not managed by the script at
-  all** - staffing is the operator's responsibility.
-- **Supply chains**: `Client::supply_chains(body_id)` caches
-  `trade/view_supply_chains` (~1 h, invalidated by every chain mutator);
-  `Client::create/update/delete_supply_chain` wrappers record the chain
-  in the persistent `trade_chain_registry` (chain_id -> purpose, mission
-  ids, endpoints) purely for observability - the reconcile pass makes
-  all its decisions from the views and the in-memory desired set, never
-  from the registry, and no adoption/pruning pass runs. Chain deliveries
-  shift the target's stores hourly, so the 30-minute stored-snapshot TTL
-  naturally covers them; a half-TTL of chain rate is noise at mission
-  scales, and a premature completion attempt bounces off the server's
-  1013 feedback loop.
+  recovery.
 - Resource production rates come from `estimated_body_status` (zero RPC),
-  falling back to `body_status` when no snapshot exists. A zero-RPC
-  aggregate gate skips haul-source bodies whose category total (from
-  `estimated_body_status`) cannot cover the shortfall.
+  falling back to `body_status` when no snapshot exists (the
+  classification trade rules use them; nothing in fulfillment does).
 - `transmute_resource` success and successful `mission_complete` apply
   their known resource changes via `trade_stored_delta` (update, never
   invalidate).
@@ -731,7 +614,7 @@ budget re-querying them:
   `transporter/view_my_market`.
 - Projected steady-state cost: ~4 `mission_list` + ~4 `port_all_ships` +
   at most one stored-resource fetch per body per run (TTL-bounded) plus
-  actual work calls - roughly 400-500 RPC/day (supply chains replace per-trip hauls with fire-and-forget rates).
+  actual work calls.
 
 ## Edge cases
 
@@ -747,26 +630,9 @@ budget re-querying them:
 - Transporter missing, level 0, or market down: skip the sales phase (and
   transmutation) with a report.
 - No Mission Command on any body: report and exit.
-- A chain stalls (`stalled`, source dry): the server auto-resumes when the
-  source recovers; the next run's desired set naturally re-points capacity
-  elsewhere if the stall persists.
-- Duty ships run short on a source: `percent_transferred` sits below 100
-  and the chain moves slower than its rate until the operator parks more
-  or bigger supply ships there. The script neither adds, removes, nor
-  trims around duty capacity.
-- Chain slots exhausted on a source: the reconcile replacement algorithm
-  picks the best victim - same resource first, then the highest transfer
-  rate - among existing chains not in the Desired List; if every slot is
-  desired, the extra action is silently dropped this run.
-- Balance flow targeting: only one balance desired chain per resource
-  type (largest-surplus -> largest-deficit) is added per run; a mission
-  desired chain on the same source|target|resource absorbs the key and
-  the balance half is skipped. Targets above 90% of a category's storage
-  are never balance targets.
 - An excluded body disappears entirely (abandonment completes): the
-  `--exclude-body` name resolves to nothing, warns, and is ignored;
-  desired-set entries never reference it, and a lingering existing chain
-  to it can only be displaced by the replacement algorithm.
+  `--exclude-body` name resolves to nothing, warns, and is ignored; its
+  records stay on disk untouched.
 - Ships with identical stats produce identical scheme names; the server
   breaks the tie by id, and either ship is equally qualified - no rename
   contest occurs.
@@ -782,9 +648,8 @@ budget re-querying them:
   before hand-in is not a consumption candidate, since only `Docked` ships
   qualify.
 - `--noaction` level 1: performs no RPC mutations (send/push/rename/
-  transmute/skip/complete/list/chain-create-update-delete);
-  still vends, records, classifies, and prints the plan (including the
-  chain actions it would take at reconciliation). Level >= 2: performs no RPC at all - including reads
+  transmute/skip/complete/list);
+  still vends, records, classifies, and prints the plan. Level >= 2: performs no RPC at all - including reads
   and the login - prints the disk-only report, and exits without writing
   records.
 
@@ -801,10 +666,11 @@ budget re-querying them:
   never modified.
 - `missions/` in `.gitignore`.
 - Client.pm: the trade-cache infrastructure (stored snapshots, pending
-  arrivals, trade ship types) plus the supply-chain wrappers
+  arrivals, trade ship types) plus the supply-chain support wrappers
   (`supply_chains` view cache, create/update/delete,
-  `trade_chain_registry`; the duty add/remove wrappers remain available
-  to Client consumers but missionary no longer calls them).
+  `trade_chain_registry`, duty add/remove). They are kept for the
+  cargomaster design (`specs/cargomaster.md`) and other consumers
+  (e.g. `dans_dory.pl`); missionary.pl no longer calls any of them.
 
 ## Verification
 
@@ -821,16 +687,14 @@ budget re-querying them:
    (verify with `view_my_market`).
 6. Confirm the scheduled task runs it at :00-:04 and :30-:34 with
    `--exclude-body Noseeum` and appends to `logs/missionary.log`.
- 7. Supply-chain tests (FakeClient chain-state client): mission haul
-    planning into `%desired_chains` (key, summed rate, purpose, no RPC);
-    reconcile create/update/skip-small-change; the per-source
-    `max_supply_chains` cap; the global Action List cap at 10; the
-    replacement algorithm at slot cap (Desired-List protection,
-    same-resource priority, delete+create only when the target differs);
-    balance desired chains fed from the net-generation formulas (fake
-    densities, buildings, excavators) with the 90% target guard and the
-    mission-key absorption; excluded-body invisibility and record-only
-    missions.
+ 7. Transmutation and shortfall-report tests (FakeClient): disabled by
+     default - no `transporter/trade_one_for_one` call, the shortfall
+     lands in the aggregated line; enabled via `--transmute` with the
+     resource shortfall as the sole gap - one swap, delta applied to the
+     stored snapshot; enabled but another hard shortfall present (e.g.
+     happiness short) - no swap call, both items in the single
+     aggregated blocker line; multiple shortfall kinds log as exactly
+     one line and one blocker action per mission.
 8. Unit-test the consumption mirror and rename policy: with a fabricated
    docked fleet, the would-consume set reproduces the server's algorithm
    (alphabetical by name/id, tightest-slack greedy, no ship used twice);
