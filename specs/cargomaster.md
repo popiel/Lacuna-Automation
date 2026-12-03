@@ -4,9 +4,9 @@
 
 Own **empire resource balancing** via supply chains: keep resource
 accumulation even across colonies so future needs can be met from
-stocks on hand. No `cargomaster.pl` exists yet - this spec defines the
-tool. The scope is **balancing only**; the RPC-level support it needs
-already exists in `Client.pm` and is kept there.
+stocks on hand. Implemented by `cargomaster.pl` in the repo root. The
+scope is **balancing only**; the RPC-level support it needs already
+exists in `Client.pm` and is kept there.
 
 - **Report**: every run prints per-body resource generation, grouped
   by category with the aggregate rate, then the individual type
@@ -30,12 +30,18 @@ already exists in `Client.pm` and is kept there.
   food and ore generated on a planet is determined by **summing the
   output of individual producer buildings** - per-building rates from
   the cached `Client::building_stats_for_level` (one read per
-  building+level), never from raw category totals alone.
+  building+level), never from raw category totals alone. Producers
+  are identified data-driven, not by name: any building whose stats
+  report `food_hour`/`ore_hour` > 0 is a food/ore producer, covering
+  Mine, Mining Ministry, the LCOT plans, and Beach permanents alike.
   - Food types per producer come from a **lookup table** (building
     name -> food types, as in `show_foods.pl`); a producer's
     `food_hour` splits evenly across its types (the LCOT plans make
     six foods each). A food type's gross rate is the sum of the
-    per-building contributions to it.
+    per-building contributions to it. A food producer missing from
+    the table contributes nothing to the shares - the category-total
+    scaling (below) spreads its output across the listed types
+    proportionally.
   - Ore producers contribute their per-building `ore_hour` to the
     body's gross total; the split across ore types is **proportional
     to the body's ore densities**
@@ -64,11 +70,12 @@ already exists in `Client.pm` and is kept there.
   exactly zero distance (never a candidate).
 - **Never drive a planet's net negative**: a desired rate is capped at
   the source body's net generation of that resource (native plus
-  incoming minus its other outgoing chains), rounded down to a
-  multiple of 100; a cap that floors below 100/h produces no chain.
-  The guard applies to every rate the mutation pass sets, so at no
-  point does a chain leave a planet's net production of its resource
-  below zero.
+  incoming minus its other outgoing chains, **all reckoned at full
+  chain rate** - percent is ignored, so the guard holds even once
+  duty ships fully staff every chain), rounded down to a multiple of
+  100; a cap that floors below 100/h produces no chain. The guard
+  applies to every rate the mutation pass sets, so at no point does a
+  chain leave a planet's net production of its resource below zero.
 - **Mutation pass** (only when `--update N` is passed; a plain run is
   report-only): fetch each source's cached `view_supply_chains`
   (which carries `max_supply_chains` = Trade Ministry effective level
@@ -112,6 +119,60 @@ already exists in `Client.pm` and is kept there.
   purely for observability.
 - Excluded bodies (abandonments) are invisible: never sources or
   targets of balance chains.
+
+## Report
+
+The default mode - every run prints it, with or without `--update`:
+
+- One block per body, grouped by resource category (water, energy,
+  waste, ore, food). The category line carries the **aggregate
+  rates**; the type lines under ore and food carry the **individual
+  generation rates**.
+- Every line shows both figures on the same line: **native**
+  production (building sums for food/ore, `*_hour` for the rest,
+  before chains) and **after-chain** net (native minus outgoing plus
+  incoming chain flows, at `resource_hour x percent`).
+- Water, energy, and waste are single-type categories and appear only
+  as the category line; ore and food list every produced type, plus
+  types a chain touches (native 0, after chains > 0); types with no
+  production and no chain flow are omitted.
+- Type names are padded **after the colon** to the widest type label
+  printed in the body's block (ores and foods share one width), so
+  every native and after-chain rate lines up vertically.
+
+    Overlook:
+      water:  native    1200/h, after chains     900/h
+      energy: native     800/h, after chains     800/h
+      waste:  native      60/h, after chains      60/h
+      ore:    native    5000/h, after chains   4600/h
+        gold:    native    1250/h, after chains   1050/h
+        bauxite: native    1750/h, after chains   1750/h
+      food:   native    3000/h, after chains   2600/h
+        algae:   native     900/h, after chains    700/h
+
+## CLI
+
+Usage: `./run_perl.sh cargomaster.pl [--body Name] [--exclude-body Name]
+[--update N]`
+
+- `--body` / `-b`: repeatable; restrict to named colonies (default
+  all colonies).
+- `--exclude-body` / `-x`: repeatable; a body invisible to balancing -
+  never a chain source or target (still reported). Resolution warns
+  and ignores names that no longer exist.
+- `--update N`: perform the mutation pass - up to N supply chains,
+  the desired-rate-furthest-from-current first, are conformed
+  (update-in-place, create, or replace). Omitted: **report-only**,
+  zero chain mutations.
+- `--debug` (repeatable), `--quiet`, `--config file`, `--help` as
+  usual.
+
+The script is built as a class: `Cargomaster->new(client => ...,
+out => ..., args => { update, bodies, exclude })` receives a Client
+instance, an output wrapper (with `emit`/`emit_debug`), and the parsed
+CLI arguments; every run method lives on the instance, so tests
+inject fakes and no state leaks between them. Only the constant
+lookup tables (the building -> food table) are package globals.
 
 ## Server-side facts this design depends on
 
@@ -195,8 +256,15 @@ server.)
 
 ## Files
 
+- `cargomaster.pl` in the repo root - the class-based implementation
+  (`Cargomaster->new(client => ..., out => ..., args => ...)`; all
+  state on the instance, only the constant lookup tables are package
+  globals).
+- `t/test_cargomaster.t.pl`: unit tests with fakes injected through
+  the constructor (report format, generation model, desired-set
+  quantization and guards, mutation pass, victim replacement,
+  instance isolation).
 - `Client.pm`: the wrappers above (view cache, create/update/delete,
-  registry, duty add/remove) - shared support; no script currently
-  manages chains end-to-end.
+  registry, duty add/remove) - shared support.
 - `t/test_client_trade_cache.t.pl`: covers the wrappers (cache
   behavior, positional wire formats, registry bookkeeping).
