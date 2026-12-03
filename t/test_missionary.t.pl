@@ -22,8 +22,7 @@ our ($noaction, $quiet, $missions_dir, $debug, $copies_goal, $copies_keep, $list
      $current_body_name, $server_mission_dir, $server_lib_dir, $prioritized_specs,
      @ore_types, @food_types,
      %buildings_for, %mc_for, %trade_for, %transporter_for, %ports_for, %yards_for,
-     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded,
-     %food_production_classes, %desired_chains);
+     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded);
 
 $noaction = 1;
 $quiet    = 1;
@@ -1242,7 +1241,7 @@ subtest 'body label' => sub {
 };
 
 subtest 'trade ship selection and source gate' => sub {
-  plan tests => 6;
+  plan tests => 4;
   %ships_by_body = (
     10 => [
       { id => 1, type => 'dory',    task => 'Docked',     hold_size => 5000 },
@@ -1258,17 +1257,6 @@ subtest 'trade ship selection and source gate' => sub {
   is(trade_ship_for(10, {}), undef, 'no capable types means no hauler');
   is(trade_ship_for(11, { dory => 1 }), undef, 'unknown body has no hauler');
   %ships_by_body = ();
-
-  my $saved_client = $client;
-  $client = FakeClient->new(responses => {
-    estimated_body_status => sub {
-      my ($self, $body_id) = @_;
-      return { ore_stored => $body_id == 10 ? 2000 : 100 };
-    },
-  });
-  ok(source_could_supply(10, 'gold', 1500), 'aggregate covers the shortfall');
-  ok(!source_could_supply(11, 'gold', 1500), 'aggregate gate rejects thin sources');
-  $client = $saved_client;
 };
 
 subtest 'anchor stored via client cache' => sub {
@@ -1287,387 +1275,6 @@ subtest 'anchor stored via client cache' => sub {
   $client = $saved_client;
 };
 
-sub chain_state_client {
-  my (%args) = @_;
-  my $state = { chains => [], percent => 100, next_id => 500, registry => {} };
-  my @created;
-  my $client = FakeClient->new(
-    buildings => {},
-    responses => {
-      supply_chains => sub {
-        my ($self, $body_id) = @_;
-        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ],
-                 max_supply_chains => $args{max_chains} // 15 };
-      },
-      create_supply_chain => sub {
-        my ($self, $body_id, $target_id, $resource, $rate, $purpose, $missions) = @_;
-        my $chain = {
-          id => $state->{next_id}++, body => { id => $target_id },
-          resource_type => $resource, resource_hour => $rate,
-          percent_transferred => $state->{percent}, stalled => 0,
-        };
-        push @{$state->{chains}}, $chain;
-        $state->{registry}{$chain->{id}} = {
-          purpose => $purpose // 'balance', body_id => $body_id,
-          target_id => $target_id, resource => $resource,
-          missions => $missions || [],
-        };
-        push @created, [ $body_id, $target_id, $resource, $rate, $purpose, $missions ];
-        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
-      },
-      update_supply_chain => sub {
-        my ($self, $body_id, $chain_id, $resource, $rate) = @_;
-        for my $chain (@{$state->{chains}}) {
-          next unless $chain->{id} == $chain_id;
-          $chain->{resource_type} = $resource if defined $resource;
-          $chain->{resource_hour} = $rate if defined $rate;
-        }
-        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
-      },
-      delete_supply_chain => sub {
-        my ($self, $body_id, $chain_id) = @_;
-        $state->{chains} = [ grep { $_->{id} != $chain_id } @{$state->{chains}} ];
-        return { supply_chains => [ map { {%$_} } @{$state->{chains}} ], max_supply_chains => 15 };
-      },
-      add_ship_to_supply_duty => sub {
-        $state->{percent} = 100;
-        $_->{percent_transferred} = 100 for @{$state->{chains}};
-        return { status => {} };
-      },
-      trade_chain_registry => sub { return { chains => $state->{registry} } },
-      trade_chain_register => sub {
-        my ($self, $chain_id, %fields) = @_;
-        $state->{registry}{$chain_id} = \%fields;
-        return \%fields;
-      },
-      trade_stored_resources => sub {
-        my ($self, $body_id) = @_;
-        return { resources => $args{stored}{$body_id} || {}, _fetched => time() };
-      },
-      estimated_body_status => sub {
-        my ($self, $body_id) = @_;
-        return $args{status}{$body_id}
-            || { ore_stored => 1000000, food_stored => 1000000,
-                 water_stored => 1000000, energy_stored => 1000000,
-                 waste_stored => 1000000 };
-      },
-      body_buildings => sub {
-        my ($self, $body_id) = @_;
-        return $args{buildings}{$body_id} if $args{buildings}{$body_id};
-        return { buildings => {}, status => { body => { id => $body_id } } };
-      },
-    },
-  );
-  return ($client, $state, \@created);
-}
-
-sub chain_haul_entry {
-  my %mission = @_;
-  return {
-    rec => {
-      id => $mission{id} // 7, name => $mission{name} // 'Gold Digger',
-      status => 'active', actions => [], first_seen_epoch => time(),
-      %mission{qw(first_seen_epoch)},
-    },
-    mission => {
-      id => $mission{id} // 7, name => $mission{name} // 'Gold Digger',
-      objectives => $mission{objectives} // ['5,000 gold'],
-      rewards => $mission{rewards} // [],
-    },
-    on => [ { body_id => $mission{anchor} // 20, building_id => 200 } ],
-    class => 'useful',
-  };
-}
-
-subtest 'mission hauling plans a supply chain' => sub {
-  plan tests => 14;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, ships => { %ships_by_body }, trade => { %trade_for },
-                ports => { %ports_for }, specs => $prioritized_specs,
-                excluded => { %excluded }, ttl => $stored_ttl };
-  %trade_for = (10 => 502);
-  %ports_for = (10 => [10]);
-  $prioritized_specs = {};
-  %excluded = ();
-  %ships_by_body = (10 => [ { id => 9, type => 'dory', task => 'Docked',
-                              hold_size => 400, speed => 1250, berth_level => 1 } ]);
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  %desired_chains = ();
-  my ($chain_client, $state, $created) = chain_state_client(
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
-  $client = $chain_client;
-
-  my $entry = chain_haul_entry();
-  my $result = haul_resource($entry, 'gold', 4900, 20, [10, 20]);
-  is($result, 'chained', 'haul plans a chain');
-  is(scalar keys %desired_chains, 1, 'one desired chain recorded');
-  my ($key) = keys %desired_chains;
-  is($key, '10|20|gold', 'desired chain key is source|target|resource');
-  is($desired_chains{$key}{rate}, 69, 'rate = ceil(shortfall / 72h)');
-  is($desired_chains{$key}{source}, 10, 'source recorded');
-  is($desired_chains{$key}{target}, 20, 'target recorded');
-  is($desired_chains{$key}{resource}, 'gold', 'resource recorded');
-  is($desired_chains{$key}{purpose}, 'mission', 'mission purpose');
-  is(scalar @$created, 0, 'no chain created during planning');
-  is(scalar $chain_client->calls_for('create_supply_chain'), 0,
-     'no create RPC during planning');
-  my ($action) = grep { $_->{action} eq 'chain' } @{$entry->{rec}{actions}};
-  ok($action, 'chain action recorded');
-  is($action->{rate}, 69, 'rate recorded');
-
-  %excluded = (10 => 1);
-  ($chain_client, $state, $created) = chain_state_client(
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
-  $client = $chain_client;
-  $entry = chain_haul_entry();
-  $result = haul_resource($entry, 'gold', 4900, 20, [10, 20]);
-  is($result, '', 'excluded source yields no chain');
-  is(scalar @$created, 0, 'nothing created from an excluded body');
-  %excluded = ();
-
-  ($client, $prioritized_specs, %ships_by_body, %trade_for, %ports_for, %body_name)
-    = ($saved->{client}, $saved->{specs}, %{$saved->{ships}}, %{$saved->{trade}},
-       %{$saved->{ports}}, ());
-  %excluded = %{$saved->{excluded}};
-  %body_name = ();
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'reconcile_chains creates missing chains' => sub {
-  plan tests => 7;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502, 20 => 503);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  %desired_chains = (
-    '10|20|gold' => { source => 10, target => 20, resource => 'gold',
-                      rate => 100, purpose => 'mission' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
-  $client = $chain_client;
-
-  reconcile_chains([10, 20]);
-  is(scalar @{$state->{chains}}, 1, 'one chain created');
-  my $c = $state->{chains}[0];
-  is($c->{resource_type}, 'gold', 'chain carries the resource');
-  is($c->{body}{id}, 20, 'chain targets the anchor');
-  is($c->{resource_hour}, 100, 'chain at desired rate');
-  is($state->{registry}{$c->{id}}{purpose}, 'mission', 'registered as mission');
-  is(scalar $chain_client->calls_for('update_supply_chain'), 0,
-     'no update when creating');
-  is(scalar $chain_client->calls_for('delete_supply_chain'), 0,
-     'no delete when creating');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'reconcile_chains updates existing chains' => sub {
-  plan tests => 6;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  %desired_chains = (
-    '10|20|gold' => { source => 10, target => 20, resource => 'gold',
-                      rate => 150, purpose => 'mission' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
-  $client = $chain_client;
-  push @{$state->{chains}}, { id => 4242, body => { id => 20 },
-    resource_type => 'gold', resource_hour => 50,
-    percent_transferred => 100, stalled => 0 };
-  $state->{registry}{4242} = { purpose => 'balance', body_id => 10,
-                               target_id => 20, resource => 'gold', missions => [] };
-
-  reconcile_chains([10, 20]);
-  is(scalar $chain_client->calls_for('update_supply_chain'), 1,
-     'one update for existing chain');
-  my ($upd) = $chain_client->calls_for('update_supply_chain');
-  is_deeply([@$upd[2..4]], [4242, 'gold', 150], 'update to desired rate');
-  is($state->{chains}[0]{resource_hour}, 150, 'chain rate updated in state');
-  is($state->{registry}{4242}{purpose}, 'balance', 'purpose untouched by rate update');
-  is(scalar $chain_client->calls_for('create_supply_chain'), 0,
-     'no create when updating');
-  is(scalar $chain_client->calls_for('delete_supply_chain'), 0,
-     'no delete when updating');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'reconcile_chains skips small changes' => sub {
-  plan tests => 4;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  %desired_chains = (
-    '10|20|gold' => { source => 10, target => 20, resource => 'gold',
-                      rate => 105, purpose => 'mission' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
-  $client = $chain_client;
-  push @{$state->{chains}}, { id => 4242, body => { id => 20 },
-    resource_type => 'gold', resource_hour => 100,
-    percent_transferred => 100, stalled => 0 };
-
-  reconcile_chains([10, 20]);
-  is(scalar $chain_client->calls_for('update_supply_chain'), 0,
-     'no update under 10% change');
-  is(scalar $chain_client->calls_for('create_supply_chain'), 0,
-     'no create under 10% change');
-  is(scalar $chain_client->calls_for('delete_supply_chain'), 0,
-     'no delete under 10% change');
-  is(scalar @{$state->{chains}}, 1, 'chain untouched');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'reconcile_chains per-source cap' => sub {
-  plan tests => 3;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret', 30 => 'Third');
-
-  %desired_chains = (
-    '10|20|gold'  => { source => 10, target => 20, resource => 'gold', rate => 100, purpose => 'mission' },
-    '10|30|water' => { source => 10, target => 30, resource => 'water', rate => 200, purpose => 'mission' },
-    '10|20|waste' => { source => 10, target => 20, resource => 'waste', rate => 50, purpose => 'mission' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    max_chains => 2,
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 }, 30 => { water => 100 } });
-  $client = $chain_client;
-
-  reconcile_chains([10, 20, 30]);
-  is(scalar $chain_client->calls_for('create_supply_chain'), 2,
-     'per-source cap keeps top 2 by rate');
-  is(scalar @{$state->{chains}}, 2, 'only two chains for source 10');
-  is(scalar $chain_client->calls_for('update_supply_chain'), 0,
-     'no updates when all created');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'reconcile_chains action list capped at 10' => sub {
-  plan tests => 3;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  # 12 desired chains, all new (pct 100); only top 10 by pct (all tie at 100) -> first 10 by rate
-  for my $i (1 .. 12) {
-    $desired_chains{sprintf("10|%d|gold", $i)} = {
-      source => 10, target => $i, resource => 'gold', rate => $i * 10, purpose => 'balance' };
-  }
-  my ($chain_client, $state) = chain_state_client(
-    stored => { 10 => { gold => 200000 } });
-  $client = $chain_client;
-
-  reconcile_chains([10, 20]);
-  is(scalar $chain_client->calls_for('create_supply_chain'), 10,
-     'action list capped at 10');
-  is(scalar $chain_client->calls_for('update_supply_chain'), 0,
-     'no updates');
-  is(scalar $chain_client->calls_for('delete_supply_chain'), 0,
-     'no deletes');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'reconcile_chains replaces a chain at slot cap' => sub {
-  plan tests => 6;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret', 30 => 'Third');
-
-  # source 10 is at its cap (max_chains => 1) with a balance water chain to 20.
-  # Desired: gold 10->30 at high rate. Same-resource priority doesn't match (gold vs water),
-  # so the only existing chain (water) is replaced; target differs -> delete + create.
-  %desired_chains = (
-    '10|30|gold' => { source => 10, target => 30, resource => 'gold',
-                      rate => 100, purpose => 'mission' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    max_chains => 1,
-    stored => { 10 => { gold => 20000, water => 5000 }, 30 => { gold => 100 } });
-  $client = $chain_client;
-  push @{$state->{chains}}, { id => 4242, body => { id => 20 },
-    resource_type => 'water', resource_hour => 10,
-    percent_transferred => 100, stalled => 0 };
-  $state->{registry}{4242} = { purpose => 'balance', body_id => 10,
-                               target_id => 20, resource => 'water', missions => [] };
-
-  reconcile_chains([10, 20, 30]);
-  is(scalar $chain_client->calls_for('delete_supply_chain'), 1,
-     'one delete to free a slot');
-  my ($del) = $chain_client->calls_for('delete_supply_chain');
-  is_deeply([@$del[1..2]], [10, 4242], 'delete targets the existing chain');
-  is(scalar $chain_client->calls_for('create_supply_chain'), 1,
-     'one create for the desired chain');
-  my ($cre) = $chain_client->calls_for('create_supply_chain');
-  is_deeply([@$cre[1..4]], [10, 30, 'gold', 100], 'create with desired values');
-  is(scalar(grep { $_->{id} == 4242 } @{$state->{chains}}), 0,
-     'deleted chain removed from state');
-  is(scalar $chain_client->calls_for('update_supply_chain'), 0,
-     'no update in replace-with-different-target');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
 subtest 'record-only missions on excluded anchors' => sub {
   plan tests => 4;
   my $saved_noaction = $noaction;
@@ -1684,17 +1291,27 @@ subtest 'record-only missions on excluded anchors' => sub {
   %excluded = (30 => 1);
   %ships_by_body = (10 => [], 30 => []);
 
-  my $entry = chain_haul_entry(id => 8, anchor => 30, objectives => ['5,000 gold'],
-                               rewards => ['1 Lost City of Tyleon (A) level 1 plan']);
-  $entry->{rec} = record_instance($missions_dir, $entry->{mission}, 30, 300);
-  my ($chain_client, $state, $created) = chain_state_client(
-    stored => { 10 => { gold => 20000 }, 30 => { gold => 0 } });
-  $client = $chain_client;
+  my $mission = {
+    id => 8, name => 'Gold Digger', description => 'x',
+    objectives => ['5,000 gold'],
+    rewards => ['1 Lost City of Tyleon (A) level 1 plan'],
+    max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 30, 300),
+    mission => $mission,
+    on => [ { body_id => 30, building_id => 300 } ],
+    class => 'useful',
+  };
+  $client = FakeClient->new(responses => {
+    trade_stored_resources => { resources => { gold => 20000 } },
+  });
 
   fulfill_missions([$entry], { 10 => { plans => [] }, 30 => { plans => [] } });
-  is(scalar $chain_client->calls_for('trade_stored_resources'), 0,
+  is(scalar $client->calls_for('trade_stored_resources'), 0,
      'no stored reads for a record-only anchor');
-  is(scalar @$created, 0, 'no chains created toward an excluded anchor');
+  is(scalar $client->calls_for('empire_status'), 0,
+     'no empire status reads for a record-only anchor');
   my ($blocker) = grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}};
   ok($blocker, 'exclusion blocker recorded');
   like($blocker->{note}, qr/anchor excluded/, 'blocker names the reason');
@@ -1709,254 +1326,183 @@ subtest 'record-only missions on excluded anchors' => sub {
   $noaction = $saved_noaction;
 };
 
-subtest 'food production parsing' => sub {
-  plan tests => 6;
-  my $saved_lib = $server_lib_dir;
-  my $saved_classes = { %food_production_classes };
-  $server_lib_dir = tempdir(CLEANUP => 1);
-  %food_production_classes = ();
-  my $food_dir = File::Spec->catfile($server_lib_dir, 'Lacuna', 'DB', 'Result', 'Building', 'Food');
-  make_path($food_dir);
-  open(my $fh, '>', File::Spec->catfile($food_dir, 'FakeFarm.pm')) or die $!;
-  print {$fh} <<"END";
-use constant name => 'Fake Farm';
-use constant prod_rate => FAST;
-use constant fakebean_production => 30;
-push \@{\$foods}, qw(fakebean);
-END
-  close $fh;
-  open($fh, '>', File::Spec->catfile($food_dir, 'FakeBase.pm')) or die $!;
-  print {$fh} <<"END";
-use constant name => 'Fake Base';
-use constant fakecorn_production => 28;
-push \@{\$foods}, qw(fakecorn);
-END
-  close $fh;
+sub capture_stdout {
+  my $code = shift;
+  my $out = '';
+  open(my $saved, '>&', STDOUT) or die "Can't dup STDOUT: $!";
+  close STDOUT;
+  open(STDOUT, '>', \$out) or die "Can't redirect STDOUT: $!";
+  $code->();
+  close STDOUT;
+  open(STDOUT, '>&', $saved) or die "Can't restore STDOUT: $!";
+  close $saved;
+  return $out;
+}
 
-  @food_types = qw(fakebean fakecorn);
-  my %classes = food_production_classes();
-  is($classes{'Fake Farm'}{prod_rate}, 1.45, 'symbolic prod_rate resolved');
-  is($classes{'Fake Farm'}{types}{fakebean}, 30, 'production constant parsed');
-  is($classes{'Fake Base'}{prod_rate}, 1.40, 'inherited Building prod_rate defaulted');
-  is($classes{'Fake Base'}{types}{fakecorn}, 28, 'base class production parsed');
-  is(scalar(keys %classes), 2, 'both fake classes');
+sub transmute_state_client {
+  my (%responses) = @_;
+  return FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    body_status => { happiness => 50000 },
+    glyph_list => { glyphs => [] },
+    trade_stored_resources => { resources => { gold => 100, bauxite => 20000 } },
+    'transporter/trade_one_for_one' => { status => {} },
+    %responses,
+  });
+}
 
-  $server_lib_dir = $saved_lib;
-  %food_production_classes = ();
-  @food_types = ();
-  load_resource_types();
-  %classes = food_production_classes();
-  ok($classes{'Algae Cropper'}{types}{algae} == 23 && $classes{'Dairy Farm'}{prod_rate} == 1.45,
-     'real clone parses with overrides and defaults');
-  %food_production_classes = %$saved_classes;
-};
+sub transmute_entry {
+  my (%args) = @_;
+  my $mission = {
+    id => 21, name => 'Gold Digger', description => 'x',
+    objectives => $args{objectives} // ['5,000 gold'],
+    rewards => ['1 Lost City of Tyleon (A) level 1 plan'],
+    max_university_level => 20, date_posted => 'y',
+  };
+  return {
+    rec => record_instance($missions_dir, $mission, 20, 200),
+    mission => $mission,
+    on => [ { body_id => 20, building_id => 200 } ],
+    class => 'lcot',
+  };
+}
 
-subtest 'balance rate formulas' => sub {
-  plan tests => 7;
-  my $saved = { excluded => { %excluded }, classes => { %food_production_classes } };
-  %excluded = ();
-  %food_production_classes = ();
-  my ($client2, $state) = chain_state_client(
-    status => {
-      10 => { water_hour => 100, ore_hour => 500, food_hour => 644,
-              ore => { gold => 100, bauxite => 300 } },
-    },
-  );
-  $client = $client2;
+sub save_transmute_state {
+  return {
+    client => $client, dir => $missions_dir, noaction => $noaction,
+    cap => $transmute_cap, floor => $essentia_floor, sst => $sst_body_id,
+    quiet => $quiet,
+    transporter => { %transporter_for }, excluded => { %excluded },
+    names => { %body_name }, ships => { %ships_by_body },
+    trade => { %trade_for }, ports => { %ports_for },
+  };
+}
 
-  is(balance_rate(10, 'water'), 100, 'water rate direct from status');
-  is(balance_rate(10, 'waste'), 0, 'zero production floors at zero');
-
-  my ($client3, $state3) = chain_state_client(
-    status => { 11 => { ore_hour => 500, ore => { gold => 100, bauxite => 300 } } },
-  );
-  $client3->{responses}{view_excavators} = { excavators => [
-    { body => { ore => { gold => 50 }, subtype => 'p32' } },
-    { body => { ore => { gold => 1, bauxite => 1 }, subtype => 'p33' } },
-  ] };
-  $client = $client3;
-  is(balance_rate(11, 'gold'), 643, 'ore density split plus excavator streams with p33 flattening');
-  is(balance_rate(11, 'bauxite'), 843, 'bauxite gets its density share plus p33 stream');
-  is(balance_rate(11, 'water'), 0, 'missing water production is zero');
-
-  my ($client4, $state4) = chain_state_client(
-    status => { 12 => { food_hour => 644 } },
-    buildings => { 12 => { buildings => {
-      900 => { name => 'Algae Cropper', level => 2 },
-      901 => { name => 'Algae Cropper', level => 1 },
-    } } },
-  );
-  $client = $client4;
-  is(balance_rate(12, 'algae'), 644, 'food rates fitted to the food_hour total');
-  is(balance_rate(12, 'wheat'), 0, 'unproduced food is zero');
-
+sub restore_transmute_state {
+  my $saved = shift;
+  ($client, $missions_dir, $noaction, $transmute_cap, $essentia_floor,
+   $sst_body_id, $quiet) = @{$saved}{qw(client dir noaction cap floor sst quiet)};
+  %transporter_for = %{$saved->{transporter}};
   %excluded = %{$saved->{excluded}};
-  %food_production_classes = %{$saved->{classes}};
-};
-
-subtest 'build_balance_desired feeds balance chains into the desired set' => sub {
-  plan tests => 7;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502, 20 => 503);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  %desired_chains = ();
-  my ($chain_client, $state) = chain_state_client(
-    status => {
-      10 => { ore_hour => 400, ore => { gold => 1000 }, ore_stored => 100,
-              ore_capacity => 100000 },
-      20 => { ore_hour => 0,   ore => { gold => 0 },   ore_stored => 100,
-              ore_capacity => 100000 },
-    },
-    stored => { 10 => { gold => 950 }, 20 => { gold => 100 } },
-  );
-  $client = $chain_client;
-
-  build_balance_desired([10, 20], { 10 => { supply_chains => [], max_supply_chains => 15 },
-                                    20 => { supply_chains => [], max_supply_chains => 15 } });
-  my @keys = keys %desired_chains;
-  is(scalar @keys, 1, 'one balance desired chain');
-  if (@keys) {
-    my $key = $keys[0];
-    is($desired_chains{$key}{purpose}, 'balance', 'balance purpose');
-    is($desired_chains{$key}{source}, 10, 'surplus body is source');
-    is($desired_chains{$key}{target}, 20, 'deficit body is target');
-    is($desired_chains{$key}{resource}, 'gold', 'spread resource');
-    ok($desired_chains{$key}{rate} > 0, 'positive rate');
-  }
-
-  # excluded bodies are never sources or targets
-  %excluded = (20 => 1);
-  %desired_chains = ();
-  build_balance_desired([10, 20], { 10 => { supply_chains => [], max_supply_chains => 15 },
-                                    20 => { supply_chains => [], max_supply_chains => 15 } });
-  is(scalar keys %desired_chains, 0, 'no balance chain when target excluded');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
+  %body_name = %{$saved->{names}};
+  %ships_by_body = %{$saved->{ships}};
   %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
+  %ports_for = %{$saved->{ports}};
+  return;
+}
 
-subtest 'reconcile_chains applies balance desired chains' => sub {
-  plan tests => 4;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  %desired_chains = (
-    '10|20|gold' => { source => 10, target => 20, resource => 'gold',
-                      rate => 200, purpose => 'balance' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
-  $client = $chain_client;
-
-  reconcile_chains([10, 20]);
-  is(scalar @{$state->{chains}}, 1, 'balance chain created');
-  is($state->{chains}[0]{resource_type}, 'gold', 'balance chain resource');
-  is($state->{chains}[0]{resource_hour}, 200, 'balance chain rate');
-  is($state->{registry}{ $state->{chains}[0]{id} }{purpose}, 'balance',
-     'balance chain registered as balance');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'reconcile_chains protects chains in the Desired List' => sub {
-  plan tests => 4;
-  my $saved_noaction = $noaction;
-  $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502);
-  %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
-
-  # Desired list contains gold 10->20 at rate 100. Source 10 is at cap (max 1)
-  # with an EXISTING gold 10->20 chain at rate 60. That existing chain IS in the
-  # Desired List, so it must not be replaced; instead it is updated in place.
-  %desired_chains = (
-    '10|20|gold' => { source => 10, target => 20, resource => 'gold',
-                      rate => 100, purpose => 'mission' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    max_chains => 1,
-    stored => { 10 => { gold => 20000 }, 20 => { gold => 100 } });
-  $client = $chain_client;
-  push @{$state->{chains}}, { id => 4242, body => { id => 20 },
-    resource_type => 'gold', resource_hour => 60,
-    percent_transferred => 100, stalled => 0 };
-  $state->{registry}{4242} = { purpose => 'balance', body_id => 10,
-                               target_id => 20, resource => 'gold', missions => [] };
-
-  reconcile_chains([10, 20]);
-  is(scalar $chain_client->calls_for('delete_supply_chain'), 0,
-     'no delete of a chain that is in the Desired List');
-  is(scalar $chain_client->calls_for('update_supply_chain'), 1,
-     'update the matching chain in place');
-  my ($upd) = $chain_client->calls_for('update_supply_chain');
-  is_deeply([@$upd[2..4]], [4242, 'gold', 100], 'update to desired rate');
-  is(scalar $chain_client->calls_for('create_supply_chain'), 0,
-     'no create when the slot is held by a desired chain');
-
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
-};
-
-subtest 'build_balance_desired skips mission desired chains' => sub {
+subtest 'transmutation disabled by default' => sub {
   plan tests => 3;
-  my $saved_noaction = $noaction;
+  my $saved = save_transmute_state();
   $noaction = 0;
-  my $saved = { client => $client, trade => { %trade_for },
-                excluded => { %excluded } };
-  %trade_for = (10 => 502, 20 => 503);
+  $missions_dir = tempdir(CLEANUP => 1);
+  $sst_body_id = 20;
+  %transporter_for = (20 => 999);
   %excluded = ();
-  %body_name = (10 => 'Overlook', 20 => 'Secret');
+  %body_name = (20 => 'Anchor');
+  %ships_by_body = (20 => []);
+  %trade_for = ();
+  %ports_for = ();
+  $transmute_cap = 0;
+  $client = transmute_state_client();
 
-  # A mission desired chain already exists for gold 10->20, so balance must
-  # not add a parallel balance chain for the same source|target|resource.
-  %desired_chains = (
-    '10|20|gold' => { source => 10, target => 20, resource => 'gold',
-                      rate => 100, purpose => 'mission' },
-  );
-  my ($chain_client, $state) = chain_state_client(
-    status => {
-      10 => { ore_hour => 400, ore => { gold => 1000 }, ore_stored => 100,
-              ore_capacity => 100000 },
-      20 => { ore_hour => 0,   ore => { gold => 0 },   ore_stored => 100,
-              ore_capacity => 100000 },
-    },
-    stored => { 10 => { gold => 950 }, 20 => { gold => 100 } },
-  );
-  $client = $chain_client;
-  build_balance_desired([10, 20], { 10 => { supply_chains => [], max_supply_chains => 15 },
-                                    20 => { supply_chains => [], max_supply_chains => 15 } });
-  is(scalar keys %desired_chains, 1, 'still only the mission desired chain');
-  is($desired_chains{'10|20|gold'}{purpose}, 'mission', 'purpose stays mission');
-  is(scalar $chain_client->calls_for('create_supply_chain'), 0,
-     'build_balance_desired performs no RPC');
+  my $entry = transmute_entry();
+  fulfill_missions([$entry], { 20 => { plans => [] } });
+  is(scalar $client->calls_for('transporter/trade_one_for_one'), 0,
+     'no swap when transmutation is disabled by default');
+  my ($blocker) = grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}};
+  is($blocker->{note}, 'short 4900 gold', 'shortfall reported in one aggregated note');
+  is(scalar $client->calls_for('mission_complete'), 0,
+     'completion not attempted while short');
+  restore_transmute_state($saved);
+};
 
-  %body_name = ();
-  %excluded = %{$saved->{excluded}};
-  %trade_for = %{$saved->{trade}};
-  %desired_chains = ();
-  $noaction = $saved_noaction;
+subtest 'transmutation covers a sole resource gap' => sub {
+  plan tests => 5;
+  my $saved = save_transmute_state();
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  $sst_body_id = 20;
+  %transporter_for = (20 => 999);
+  %excluded = ();
+  %body_name = (20 => 'Anchor');
+  %ships_by_body = (20 => []);
+  %trade_for = ();
+  %ports_for = ();
+  $transmute_cap = 1;
+  $client = transmute_state_client();
+
+  my $entry = transmute_entry();
+  fulfill_missions([$entry], { 20 => { plans => [] } });
+  is(scalar $client->calls_for('transporter/trade_one_for_one'), 1,
+     'one swap covers the sole gap');
+  my ($swap) = $client->calls_for('transporter/trade_one_for_one');
+  is_deeply([@$swap[1..4]], [999, 'bauxite', 'gold', 4900],
+            'swap trades surplus bauxite for the shortfall');
+  my ($transmuted) = grep { $_->{action} eq 'transmute' } @{$entry->{rec}{actions}};
+  ok($transmuted && $transmuted->{result} eq 'ok', 'transmute action recorded');
+  is(scalar(grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}}), 0,
+     'covered resource is not reported short');
+  is(scalar $client->calls_for('mission_complete'), 0,
+     'completion deferred to the next run');
+  restore_transmute_state($saved);
+};
+
+subtest 'transmutation blocked by another hard shortfall' => sub {
+  plan tests => 3;
+  my $saved = save_transmute_state();
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  $sst_body_id = 20;
+  %transporter_for = (20 => 999);
+  %excluded = ();
+  %body_name = (20 => 'Anchor');
+  %ships_by_body = (20 => []);
+  %trade_for = ();
+  %ports_for = ();
+  $transmute_cap = 1;
+  $client = transmute_state_client();
+
+  my $entry = transmute_entry(objectives => ['5,000 gold', '60,000 happiness.']);
+  fulfill_missions([$entry], { 20 => { plans => [] } });
+  is(scalar $client->calls_for('transporter/trade_one_for_one'), 0,
+     'no swap when another shortfall dooms the mission');
+  my ($blocker) = grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}};
+  is($blocker->{note}, 'short 10000 happiness, 4900 gold',
+     'happiness and gold in one aggregated note');
+  is(scalar(grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}}), 1,
+     'exactly one blocker action for the mission');
+  restore_transmute_state($saved);
+};
+
+subtest 'shortfalls aggregate into a single line' => sub {
+  plan tests => 3;
+  my $saved = save_transmute_state();
+  $noaction = 0;
+  $quiet = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  $sst_body_id = 20;
+  %transporter_for = (20 => 999);
+  %excluded = ();
+  %body_name = (20 => 'Anchor');
+  %ships_by_body = (20 => []);
+  %trade_for = ();
+  %ports_for = ();
+  $transmute_cap = 0;
+  $client = transmute_state_client();
+
+  my $entry = transmute_entry(objectives => ['5,000 gold', '2,000 water',
+                                             '2 anthracite glyph']);
+  my $out = capture_stdout(sub {
+    fulfill_missions([$entry], { 20 => { plans => [] } });
+  });
+  like($out, qr/Gold Digger: short 2 anthracite glyphs, 4900 gold, 2000 water/,
+       'all shortfalls in one line');
+  is(scalar(() = $out =~ /: short /g), 1, 'exactly one shortfall line');
+  my ($blocker) = grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}};
+  is($blocker->{note}, 'short 2 anthracite glyphs, 4900 gold, 2000 water',
+     'one blocker note carries the whole list');
+  restore_transmute_state($saved);
 };
 
 done_testing();

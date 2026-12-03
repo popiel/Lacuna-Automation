@@ -26,7 +26,7 @@ our $noaction = 0;
 our $quiet    = 0;
 our $help     = 0;
 
-our $transmute_cap = 1;
+our $transmute_cap = 0;
 our $essentia_floor_override;
 our $copies_goal = 9;
 our $copies_keep = 6;
@@ -43,8 +43,6 @@ our @ore_types;
 our @food_types;
 our %ships_by_body;
 our $prioritized_specs;
-our %food_production_classes;
-our %desired_chains;
 
 our $client;
 our $empire_name;
@@ -70,7 +68,8 @@ Usage: $0 [--body Name] [options]
                    Twice: fully offline, no RPC at all, report from disk.
   --debug   / -d   Print debug information (repeatable for more)
   --quiet          Suppress routine output; errors still print
-  --transmute      Max 1:1 transporter transmutations per run (default 1)
+  --transmute N    Enable up to N 1:1 transporter transmutations per run
+                   (default 0: disabled)
   --essentia-floor Never transmute below this essentia (default auto)
   --goal           LCOT plan copies to accumulate per letter (default 9)
   --keep           LCOT copies retained before selling surplus (default 6)
@@ -692,7 +691,6 @@ sub online_run {
   my @body_ids = resolve_bodies($status);
   return unless @body_ids;
   resolve_exclusions();
-  %desired_chains = ();
 
   my @mcs = locate_mission_commands(\@body_ids);
   emit("no Mission Command on any body; nothing to do"), return unless @mcs;
@@ -731,7 +729,6 @@ sub online_run {
                    && ($_->{rec}{status} || 'active') eq 'active' } @work;
   @todo = sort { $a->{rec}{priority} <=> $b->{rec}{priority} } @todo;
   fulfill_missions(\@todo, \%plan_lists);
-  reconcile_chains(\@body_ids);
 
   sst_sales($holdings, $listed, $trades_active, \%plan_lists) if $sst_body_id;
   summary($holdings);
@@ -1495,25 +1492,6 @@ sub anchor_stored {
   return $entry && $entry->{resources} ? $entry->{resources} : {};
 }
 
-sub category_aggregate_key {
-  my $resource = shift;
-  load_resource_types();
-  return 'water_stored'  if $resource eq 'water';
-  return 'energy_stored' if $resource eq 'energy';
-  return 'waste_stored'  if $resource eq 'waste';
-  return 'ore_stored'    if grep { $_ eq $resource } @ore_types;
-  return 'food_stored'   if grep { $_ eq $resource } @food_types;
-  return;
-}
-
-sub source_could_supply {
-  my ($body_id, $resource, $quantity) = @_;
-  my $key = category_aggregate_key($resource) or return 1;
-  my $status = $client->estimated_body_status($body_id);
-  return 1 unless $status && defined $status->{$key};
-  return ($status->{$key} || 0) >= $quantity;
-}
-
 sub trade_ship_for {
   my ($body_id, $types_override) = @_;
   return if $excluded{$body_id};
@@ -1539,240 +1517,6 @@ sub resolve_exclusions {
     next unless $id;
     $excluded{$id} = 1;
     emit("excluding $name (id $id) from all logistics", "exclude");
-  }
-  return;
-}
-
-sub find_chain_in_view {
-  my ($view, $target_id, $resource) = @_;
-  return grep {
-    (($_->{body}{id} || 0) == $target_id) && (($_->{resource_type} || '') eq $resource)
-  } @{$view->{supply_chains} || []};
-}
-
-sub haul_resource {
-  my ($entry, $resource, $quantity, $anchor_id, $body_ids) = @_;
-  my $rec = $entry->{rec};
-  my $expiry = ($rec->{first_seen_epoch} || time()) + 72 * 3600;
-  my $hours = max(1, ($expiry - time()) / 3600);
-  for my $body_id (@$body_ids) {
-    next unless $body_id != $anchor_id;
-    next if $excluded{$body_id};
-    next unless $trade_for{$body_id};
-    next unless source_could_supply($body_id, $resource, $quantity);
-    my $entry_stored = $client->trade_stored_resources($body_id, stale => $stored_ttl * 60);
-    next unless $entry_stored && $entry_stored->{resources};
-    my $surplus = ($entry_stored->{resources}{$resource} || 0) - $quantity;
-    next unless $surplus > 0;
-    my $rate = max(1, int($quantity / $hours) + (($quantity % $hours) ? 1 : 0));
-    my $key = "$body_id|$anchor_id|$resource";
-    if (exists $desired_chains{$key}) {
-      $desired_chains{$key}{rate} += $rate;
-    }
-    else {
-      $desired_chains{$key} = { source => $body_id, target => $anchor_id,
-                                resource => $resource, rate => $rate, purpose => 'mission' };
-    }
-    if ($noaction) {
-      emit("would chain $resource from " . body_label($body_id) . " to "
-           . body_label($anchor_id) . " at $rate/h");
-      record_action($rec, { action => 'chain', from => $body_id, to => $anchor_id,
-                            resource => $resource, rate => $rate, result => 'simulated' });
-      return 'simulated';
-    }
-    emit("planning chain $resource from " . body_label($body_id) . " to "
-         . body_label($anchor_id) . " at $rate/h");
-    record_action($rec, { action => 'chain', from => $body_id, to => $anchor_id,
-                          resource => $resource, rate => $rate, result => 'planned' });
-    return 'chained';
-  }
-  return '';
-}
-
-sub build_balance_desired {
-  my ($body_ids, $views) = @_;
-  my ($prod, $net) = net_generation($body_ids, $views);
-  my %tstatus;
-  for my $type (keys %$prod) {
-    my @bodies = grep { !$excluded{$_} && $trade_for{$_} }
-                 keys %{$prod->{$type} // {}};
-    next unless @bodies >= 2;
-    my ($source) = sort { ($net->{$b}{$type} // 0) <=> ($net->{$a}{$type} // 0) } @bodies;
-    my ($target) = sort { ($net->{$a}{$type} // 0) <=> ($net->{$b}{$type} // 0) } @bodies;
-    next unless $source != $target;
-    my $source_net = $net->{$source}{$type} // 0;
-    my $target_net = $net->{$target}{$type} // 0;
-    next unless $source_net > 0;
-    my $delta = $source_net - $target_net;
-    next unless $delta > 0;
-    my $cat = category_for_resource($type) or next;
-    unless (exists $tstatus{$target}) {
-      $tstatus{$target} = $client->estimated_body_status($target);
-    }
-    my $tst = $tstatus{$target};
-    next if $tst && ($tst->{$cat . '_stored'} || 0) > 0.9 * ($tst->{$cat . '_capacity'} || 0);
-    my $key = "$source|$target|$type";
-    next if $desired_chains{$key} && $desired_chains{$key}{purpose} eq 'mission';
-    my $rate = max(1, int($delta / 2));
-    if (exists $desired_chains{$key}) {
-      $desired_chains{$key}{rate} += $rate;
-    }
-    else {
-      $desired_chains{$key} = { source => $source, target => $target,
-                                resource => $type, rate => $rate, purpose => 'balance' };
-    }
-  }
-  return;
-}
-
-sub apply_update {
-  my ($views, $source, $chain, $resource, $rate) = @_;
-  if ($noaction) {
-    emit("would update chain $chain->{id} ($chain->{resource_type}) -> $resource at $rate/h on "
-         . body_label($source), "chain");
-    return;
-  }
-  my $result = eval { $client->update_supply_chain($source, $chain->{id}, $resource, $rate) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    emit("update chain $chain->{id} failed: " . $e->error, "chain");
-    return;
-  }
-  die $@ if $@;
-  return unless $result;
-  $views->{$source} = $result;
-  emit("updated chain $chain->{id} to $resource at $rate/h on " . body_label($source), "chain");
-}
-
-sub apply_create {
-  my ($views, $source, $action) = @_;
-  my $rate = $action->{rate};
-  my $resource = $action->{resource};
-  my $target = $action->{target};
-  my $purpose = $action->{purpose};
-  if ($noaction) {
-    emit("would create chain $resource from " . body_label($source) . " to "
-         . body_label($target) . " at $rate/h ($purpose)", "chain");
-    return;
-  }
-  my $result = eval {
-    $client->create_supply_chain($source, $target, $resource, $rate, $purpose, []);
-  };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    emit("create chain $resource $source -> $target failed: " . $e->error, "chain");
-    return;
-  }
-  die $@ if $@;
-  return unless $result;
-  $views->{$source} = $result;
-  emit("created chain $resource from " . body_label($source) . " to "
-       . body_label($target) . " at $rate/h ($purpose)", "chain");
-}
-
-sub apply_delete {
-  my ($views, $source, $chain) = @_;
-  if ($noaction) {
-    emit("would delete chain $chain->{id} ($chain->{resource_type}) on " . body_label($source), "chain");
-    return;
-  }
-  my $result = eval { $client->delete_supply_chain($source, $chain->{id}) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    emit("delete chain $chain->{id} failed: " . $e->error, "chain");
-    return;
-  }
-  die $@ if $@;
-  return unless $result;
-  $views->{$source} = $result;
-  emit("deleted chain $chain->{id} on " . body_label($source), "chain");
-}
-
-sub reconcile_chains {
-  my $body_ids = shift;
-  my $views = {};
-  for my $body_id (@$body_ids) {
-    next if $excluded{$body_id};
-    next unless $trade_for{$body_id};
-    $current_body_name = body_label($body_id);
-    my $view = $client->supply_chains($body_id) or next;
-    $views->{$body_id} = $view;
-  }
-  $current_body_name = undef;
-
-  build_balance_desired($body_ids, $views);
-
-  my @candidates;
-  for my $key (keys %desired_chains) {
-    my $d = $desired_chains{$key};
-    next unless $views->{ $d->{source} };
-    my $view = $views->{ $d->{source} };
-    my ($chain) = find_chain_in_view($view, $d->{target}, $d->{resource});
-    my $current = $chain ? ($chain->{resource_hour} || 0) : 0;
-    my $pct = $current == 0 ? 100 : abs($d->{rate} - $current) / $current * 100;
-    push @candidates, { %$d, current => $current, pct => $pct, chain => $chain };
-  }
-
-  my $by_source = {};
-  for my $c (@candidates) {
-    push @{$by_source->{ $c->{source} }}, $c;
-  }
-  my @desired_list;
-  for my $source (keys %$by_source) {
-    my $view = $views->{$source} // { supply_chains => [], max_supply_chains => 15 };
-    my $max = $view->{max_supply_chains} || 15;
-    my @sorted = sort {
-      $b->{rate} <=> $a->{rate}
-        || join('|', $a->{target}, $a->{resource})
-           cmp join('|', $b->{target}, $b->{resource})
-    } @{$by_source->{$source}};
-    my $keep = min($max, scalar @sorted);
-    push @desired_list, @sorted[0 .. $keep - 1];
-  }
-
-  my @filtered = grep { $_->{pct} >= 10 } @desired_list;
-  my @action_list = sort {
-    $b->{pct} <=> $a->{pct}
-      || $b->{rate} <=> $a->{rate}
-      || join('|', $a->{source}, $a->{target}, $a->{resource})
-         cmp join('|', $b->{source}, $b->{target}, $b->{resource})
-  } @filtered;
-  splice(@action_list, 10) if @action_list > 10;
-
-  my %desired_keys = map { ( "$_->{source}|$_->{target}|$_->{resource}" ) => 1 } @desired_list;
-
-  for my $action (@action_list) {
-    my $source = $action->{source};
-    next unless $views->{$source};
-    my $view = $views->{$source};
-    my $max = $view->{max_supply_chains} || 15;
-    my ($chain) = find_chain_in_view($view, $action->{target}, $action->{resource});
-    if ($chain) {
-      apply_update($views, $source, $chain, $action->{resource}, $action->{rate});
-      next;
-    }
-    my $count = scalar @{$view->{supply_chains} || []};
-    if ($count < $max) {
-      apply_create($views, $source, $action);
-      next;
-    }
-    my @replace_pool = grep {
-      my $k = "$source|$_->{body}{id}|$_->{resource_type}";
-      !$desired_keys{$k};
-    } @{$view->{supply_chains} || []};
-    @replace_pool = sort {
-      my $a_match = ($a->{resource_type} // '') eq $action->{resource};
-      my $b_match = ($b->{resource_type} // '') eq $action->{resource};
-      $b_match <=> $a_match
-        || ($b->{resource_hour} || 0) <=> ($a->{resource_hour} || 0)
-        || ($a->{id} || 0) <=> ($b->{id} || 0);
-    } @replace_pool;
-    next unless @replace_pool;
-    my $replace = $replace_pool[0];
-    if (($replace->{body}{id} || 0) == $action->{target}) {
-      apply_update($views, $source, $replace, $action->{resource}, $action->{rate});
-    }
-    else {
-      apply_delete($views, $source, $replace);
-      apply_create($views, $source, $action);
-    }
   }
   return;
 }
@@ -1871,19 +1615,18 @@ sub transfer_ships {
   return $moved ? 'transferred' : '';
 }
 
-sub report_ship_shortfall {
+sub ship_shortfall_entries {
   my ($entry, $specs, $anchor, $ships_by_body) = @_;
-  my $rec = $entry->{rec};
   my $would = mirror_consume($ships_by_body->{$anchor} || [], $specs, 'name');
-  return if $would->{pass};
+  return () if $would->{pass};
+  my @entries;
   for my $message (@{$would->{messages}}) {
-    emit("$rec->{name}: $message", "blocker");
-    record_action($rec, { action => 'blocker', note => $message });
-    my ($display) = $message =~ /of (\S+) \(/;
-    next unless $display;
-    report_missing_ship_type(ship_type_from_display($display), $entry);
+    my ($quantity, $type) = $message =~ /^Need (\d+) of (\S+) \(/;
+    push @entries, defined $type ? "$quantity $type" : $message;
+    next unless defined $type;
+    report_missing_ship_type($type, $entry);
   }
-  return;
+  return @entries;
 }
 
 sub push_cargo {
@@ -1942,6 +1685,8 @@ sub fulfill_missions {
     }
     emit("fulfilling $rec->{name} (id $rec->{id})");
     my $pending = 0;
+    my $hard_blocker = 0;
+    my @short;
 
     for my $mv (@{$objectives->{fleet_movement}}) {
       my $eta = fleet_eta_from_actions($rec, $mv);
@@ -1958,56 +1703,36 @@ sub fulfill_missions {
         next;
       }
       my $result = send_fleet_movement($entry, $mv, \%ships_by_body);
-      $pending++ if $result =~ /^(?:sent|simulated|missing_ship)$/;
-    }
-
-    my $stored = anchor_stored($anchor);
-    my $essentia = $client->empire_status->{essentia} || 0;
-    for my $resource (sort keys %{$objectives->{resources}}) {
-      my $need = $objectives->{resources}{$resource};
-      next if ($stored->{$resource} || 0) >= $need;
-      my $short = $need - ($stored->{$resource} || 0);
-      emit("$rec->{name}: short $short $resource on " . body_label($anchor), "shortfall");
-      my $result = haul_resource($entry, $resource, $short, $anchor, \@body_ids);
-      $pending++ if $result;
-      if (!$result && $transmute_cap > 0) {
-        my ($have_res) = sort { ($stored->{$b} || 0) <=> ($stored->{$a} || 0) }
-                         grep { $_ ne $resource }
-                         sort keys %$stored;
-        $result = transmute_resource($entry, $anchor, $have_res, $resource,
-                                      $short, $essentia)
-          if $have_res;
-        $pending++ if $result;
-      }
-      if (!$result) {
-        emit("$rec->{name}: cannot cover $short $resource before expiry", "blocker");
-        record_action($rec, { action => 'blocker', note => "short $short $resource" });
+      if ($result =~ /^(?:sent|simulated)$/) {
         $pending++;
+      }
+      elsif ($result eq 'missing_ship') {
+        $pending++;
+        $hard_blocker = 1;
+        push @short, "no $mv->{ship_type} for fleet movement";
       }
     }
 
     my $anchor_happiness = eval { $client->body_status($anchor)->{happiness} } || 0;
     if ($objectives->{happiness} && $anchor_happiness < $objectives->{happiness}) {
-      my $short = $objectives->{happiness} - $anchor_happiness;
-      emit("$rec->{name}: short $short happiness on " . body_label($anchor)
-           . " (not haulable)", "blocker");
-      record_action($rec, { action => 'blocker', note => "short $short happiness" });
-      $pending++;
+      $hard_blocker = 1;
+      push @short, ($objectives->{happiness} - $anchor_happiness) . " happiness";
     }
 
-    if ($objectives->{essentia}) {
-      if ($essentia < $objectives->{essentia}) {
-        emit("$rec->{name}: short " . ($objectives->{essentia} - $essentia) . " essentia (not fabricable)",
-             "blocker");
-        record_action($rec, { action => 'blocker', note => "short essentia" });
-        $pending++;
-      }
+    my $essentia = $client->empire_status->{essentia} || 0;
+    if ($objectives->{essentia} && $essentia < $objectives->{essentia}) {
+      $hard_blocker = 1;
+      push @short, ($objectives->{essentia} - $essentia) . " essentia";
     }
 
     if (@{$objectives->{ships}}) {
       my $result = transfer_ships($entry, $objectives->{ships}, $anchor, \%ships_by_body, \@body_ids);
       $pending++ if $result && $result ne 'ok';
-      report_ship_shortfall($entry, $objectives->{ships}, $anchor, \%ships_by_body);
+      my @ship_short = ship_shortfall_entries($entry, $objectives->{ships}, $anchor, \%ships_by_body);
+      if (@ship_short) {
+        $hard_blocker = 1;
+        push @short, @ship_short;
+      }
       $ships_by_body{$anchor} = body_ships($anchor) if $result && $result ne 'ok';
     }
 
@@ -2022,7 +1747,6 @@ sub fulfill_missions {
       }
       next if $have >= $need;
       my $short = $need - $have;
-      emit("$rec->{name}: short $short $glyph_type glyphs", "shortfall");
       my $result = push_cargo($entry, "glyph $glyph_type", $anchor, \@body_ids, sub {
         my $body_id = shift;
         my $glyphs = eval { $client->glyph_list($body_id) };
@@ -2031,11 +1755,13 @@ sub fulfill_missions {
                       @{$glyphs->{glyphs} || []};
         return $found ? { type => 'glyph', name => $glyph_type, quantity => $short } : undef;
       });
-      if (!$result) {
-        emit("$rec->{name}: no source body has $short $glyph_type glyphs", "blocker");
-        record_action($rec, { action => 'blocker', note => "short $short $glyph_type glyphs" });
+      if ($result) {
+        $pending++;
       }
-      $pending++ if $result;
+      else {
+        $hard_blocker = 1;
+        push @short, "$short $glyph_type glyphs";
+      }
     }
 
     for my $spec (@{$objectives->{plans}}) {
@@ -2049,7 +1775,6 @@ sub fulfill_missions {
       }
       next if $have >= $spec->{quantity};
       my $short = $spec->{quantity} - $have;
-      emit("$rec->{name}: short $short $spec->{class_name} plans", "shortfall");
       my $result = push_cargo($entry, "plan $spec->{class_name}", $anchor, \@body_ids, sub {
         my $body_id = shift;
         my $plans = $plan_lists->{$body_id} or return;
@@ -2061,11 +1786,55 @@ sub fulfill_missions {
         return $found ? { type => 'plan', plan_type => $found->{plan_type},
                           quantity => min($short, $found->{quantity} || 1) } : undef;
       });
-      if (!$result) {
-        emit("$rec->{name}: no source body holds a sufficient $spec->{class_name} plan", "blocker");
-        record_action($rec, { action => 'blocker', note => "short $short $spec->{class_name} plans" });
+      if ($result) {
+        $pending++;
       }
-      $pending++ if $result;
+      else {
+        $hard_blocker = 1;
+        push @short, "$short $spec->{class_name} plans";
+      }
+    }
+
+    my %transmuted;
+    my $stored = anchor_stored($anchor);
+    my @short_resources;
+    for my $resource (sort keys %{$objectives->{resources}}) {
+      my $need = $objectives->{resources}{$resource};
+      next if ($stored->{$resource} || 0) >= $need;
+      push @short_resources, $resource;
+    }
+
+    if (@short_resources && !$hard_blocker && $transmute_cap > 0) {
+      for my $resource (@short_resources) {
+        last if $transmute_cap <= 0;
+        my $need = $objectives->{resources}{$resource};
+        my $short = $need - ($stored->{$resource} || 0);
+        next if $short <= 0;
+        my ($have_res) = sort { ($stored->{$b} || 0) <=> ($stored->{$a} || 0) }
+                         grep { $_ ne $resource }
+                         sort keys %$stored;
+        next unless $have_res;
+        my $result = transmute_resource($entry, $anchor, $have_res, $resource,
+                                        $short, $essentia);
+        next unless $result;
+        $pending++;
+        $essentia -= 3;
+        $transmuted{$resource} = 1;
+        $stored = anchor_stored($anchor);
+      }
+    }
+
+    for my $resource (@short_resources) {
+      next if $transmuted{$resource};
+      push @short, ($objectives->{resources}{$resource} - ($stored->{$resource} || 0))
+                   . " $resource";
+    }
+
+    if (@short) {
+      my $note = "short " . join(", ", @short);
+      emit("$rec->{name}: $note", "blocker");
+      record_action($rec, { action => 'blocker', note => $note });
+      $pending++;
     }
 
     write_json_file(record_path($missions_dir, $rec), $rec);
@@ -2279,158 +2048,6 @@ sub summary {
                join(", ", map { "$_ " . scalar @{$by_status{$_}} } sort keys %by_status),
                @outstanding ? join("", @outstanding) : 'none'));
   return;
-}
-
-sub food_production_classes {
-  return %food_production_classes if %food_production_classes;
-  load_resource_types();
-  my %food_types = map { $_ => 1 } @food_types;
-  my %growth = (
-    SLUG => 1.30, SLOW => 1.35, MED => 1.40, FAST => 1.45, EXTREME => 1.50,
-    GROWTH => 1.40, GROWTH_N => 1.40, GROWTH_S => 1.35, GROWTH_F => 1.45,
-  );
-  my $dir = File::Spec->catfile($server_lib_dir, 'Lacuna', 'DB', 'Result', 'Building', 'Food');
-  return unless -d $dir;
-  for my $file (glob(File::Spec->catfile($dir, '*.pm'))) {
-    open(my $fh, '<', $file) or next;
-    my ($name, $prod_rate, %produces, %marked);
-    while (my $line = <$fh>) {
-      $name //= $1 if $line =~ /use constant name\s+=>\s*'([^']+)'/;
-      if ($line =~ /use constant prod_rate\s*=>\s*([A-Z_]+|\d+(?:\.\d+)?)/) {
-        $prod_rate = $1 =~ /^\d/ ? $1 + 0 : $growth{$1};
-      }
-      if ($line =~ /push\s+\@\{\$foods\},\s*qw\(([^)]*)\)/) {
-        for my $type (split ' ', $1) {
-          $marked{$type} = 1 if $food_types{$type};
-        }
-      }
-      if ($line =~ /use constant (\w+)_production\s*=>\s*([\d.]+)/) {
-        $produces{$1} = $2 + 0 if $food_types{$1};
-      }
-    }
-    close $fh;
-    next unless $name;
-    $prod_rate //= 1.40;
-    my @types = grep { $marked{$_} && defined $produces{$_} } keys %marked;
-    my %rates = map { $_ => $produces{$_} } @types;
-    $food_production_classes{$name} = { prod_rate => $prod_rate, types => \%rates }
-      if %rates;
-  }
-  return %food_production_classes;
-}
-
-sub food_type_rate {
-  my ($body_id, $resource) = @_;
-  my %classes = food_production_classes();
-  return 0 unless %classes;
-  my $buildings = eval { $client->body_buildings($body_id) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return 0;
-  }
-  die $@ if $@;
-  return 0 unless $buildings;
-  my %computed;
-  my $total = 0;
-  for my $building (values %{$buildings->{buildings} || {}}) {
-    my $info = $classes{$building->{name}} || next;
-    my $level = $building->{level} || next;
-    next unless $level > 0;
-    my $scale = $info->{prod_rate} ** ($level - 1);
-    for my $type (keys %{$info->{types}}) {
-      my $rate = $info->{types}{$type} * $scale;
-      $computed{$type} += $rate;
-      $total += $rate;
-    }
-  }
-  return 0 unless $total > 0;
-  my $status = $client->estimated_body_status($body_id);
-  my $food_hour = ($status && $status->{food_hour}) || 0;
-  my $factor = $food_hour > 0 ? $food_hour / $total : 1;
-  return int(($computed{$resource} || 0) * $factor);
-}
-
-sub excavator_rates {
-  my $body_id = shift;
-  my $result = eval { $client->view_excavators($body_id) };
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return {};
-  }
-  die $@ if $@;
-  return {} unless $result;
-  my %rates;
-  for my $exc (@{$result->{excavators} || []}) {
-    my $ore = $exc->{body}{ore} or next;
-    if (($exc->{body}{subtype} || '') eq 'p33') {
-      $ore = { map { $_ => 468.6 } keys %$ore };
-    }
-    $rates{$_} += $ore->{$_} for keys %$ore;
-  }
-  return \%rates;
-}
-
-sub balance_rate {
-  my ($body_id, $resource) = @_;
-  return 0 if $excluded{$body_id};
-  my $status = $client->estimated_body_status($body_id);
-  $status = eval { $client->body_status($body_id) } unless $status;
-  if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    return 0;
-  }
-  die $@ if $@;
-  return 0 unless $status;
-  if ($resource eq 'water' || $resource eq 'energy' || $resource eq 'waste') {
-    my $key = $resource eq 'water' ? 'water_hour' : $resource eq 'energy' ? 'energy_hour' : 'waste_hour';
-    return max(0, int($status->{$key} || 0));
-  }
-  load_resource_types();
-  if (grep { $_ eq $resource } @ore_types) {
-    my $densities = $status->{ore} || {};
-    my $total = sum(values %$densities);
-    return 0 unless $total && $total > 0;
-    my $domestic = ($densities->{$resource} || 0) * ($status->{ore_hour} || 0) / $total;
-    my $excav = excavator_rates($body_id)->{$resource} || 0;
-    return max(0, int($domestic + $excav));
-  }
-  if (grep { $_ eq $resource } @food_types) {
-    return max(0, food_type_rate($body_id, $resource));
-  }
-  return 0;
-}
-
-sub category_for_resource {
-  my $resource = shift;
-  return 'water'  if $resource eq 'water';
-  return 'energy' if $resource eq 'energy';
-  return 'waste'  if $resource eq 'waste';
-  load_resource_types();
-  return 'ore'  if grep { $_ eq $resource } @ore_types;
-  return 'food' if grep { $_ eq $resource } @food_types;
-  return;
-}
-
-sub net_generation {
-  my ($body_ids, $views) = @_;
-  load_resource_types();
-  my @types = (@ore_types, @food_types, qw(water energy));
-  my (%prod, %net);
-  for my $body_id (@$body_ids) {
-    next if $excluded{$body_id};
-    for my $type (@types) {
-      my $rate = balance_rate($body_id, $type);
-      $prod{$type}{$body_id} = $rate;
-      $net{$body_id}{$type} += $rate;
-    }
-  }
-  for my $body_id (keys %$views) {
-    for my $chain (@{$views->{$body_id}{supply_chains} || []}) {
-      my $type = $chain->{resource_type} || '';
-      next unless $type;
-      my $eff = ($chain->{resource_hour} || 0) * (($chain->{percent_transferred} || 0) / 100);
-      $net{$body_id}{$type} -= $eff;
-      $net{$chain->{body}{id}}{$type} += $eff;
-    }
-  }
-  return (\%prod, \%net);
 }
 
 sub run {

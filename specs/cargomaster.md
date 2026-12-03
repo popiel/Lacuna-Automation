@@ -1,90 +1,117 @@
-# cargomaster (empire supply chain management)
+# cargomaster (empire resource balancing)
 
 ## Purpose
 
-Own all **supply chain management** for the empire. This design was
-originally implemented inside `missionary.pl`; it has been removed from
-that script (which now reports resource shortfalls instead of hauling
-them) and is preserved here for reimplementation as a dedicated tool -
-`cargomaster.pl`, no file yet. The RPC-level support it needs already
-exists in `Client.pm` and is kept there.
+Own **empire resource balancing** via supply chains: keep resource
+accumulation even across colonies so future needs can be met from
+stocks on hand. No `cargomaster.pl` exists yet - this spec defines the
+tool. The scope is **balancing only**; the RPC-level support it needs
+already exists in `Client.pm` and is kept there.
 
-- **Mission haul chains**: cover mission resource shortfalls with
-  fire-and-forget chains instead of one-shot hauls - per (source body ->
-  anchor, resource type) a chain ships `resource_hour` continuously at
-  no per-trip RPC.
-- **Empire balancing**: keep resource accumulation even across colonies
-  so future missions can be fulfilled from stocks on hand.
-- **End-of-run reconciliation**: one bounded pass (at most 10 chain
-  mutations per run) that makes the existing chains match the desired
-  set, update-in-place whenever possible.
+- **Report**: every run prints per-body resource generation, grouped
+  by category with the aggregate rate, then the individual type
+  rates - each line showing native production and after-chain net
+  side by side. Water, energy, and waste are single-type categories
+  and appear only as the category line.
+- **Empire balancing**: the same computation feeds a desired set -
+  one fire-and-forget chain per resource type, from the
+  largest-surplus body to the largest-deficit body.
+- **Mutation on request only**: chains change only with an explicit
+  `--update N` (up to N chains, the desired-rate-furthest-from-current
+  first). Without it the run is report-only, and no chain is ever
+  sized to push a planet's net production below zero.
+- **Coarse rates**: every chain `resource_hour` the tool sets is a
+  multiple of **100/h** - no fine-grained rates, so ordinary
+  production drift never triggers trivial chain tweaking.
 
 ## Key decisions
 
-- Mission chains are sized to close the shortfall before the posting
-  expires: `rate = ceil(shortfall / max(1, hours until the posting's
-  optimistic expiry first_seen + 72h))`, at least 1/hour. **No chain is
-  mutated during fulfillment work.** Every mission shortfall is
-  recorded into an in-memory **desired set** (`%desired_chains`, keyed
-  `source|target|resource`, rates summed per key, purpose `mission`),
-  and all chain RPC happens once, in the end-of-run reconciliation.
-  Chains cannot carry glyphs or plans - those travel by `trade_push`.
-- **Empire balancing runs every run and feeds the same desired set**:
-  each run computes per-body net generation per type (foods precisely
-  from buildings - clone food-building production constants x cached
-  levels, scaled to match the cached `food_hour` category total to
-  absorb affinity/efficiency; ores exactly from the cached body status
-  (`per-type = density[type] x ore_hour / sum(densities)`, the server's
-  own formula) plus active excavator streams (`view_excavators`);
-  water/energy/waste directly from `*_hour` - all adjusted by existing
-  chain flows, in/out rates x percent), then adds a desired chain
-  (purpose `balance`) from the largest-surplus body to the
-  largest-deficit body at `rate = max(1, int(delta / 2))` per resource
-  type, skipping targets above 90% of that category's storage and keys a
-  mission desired chain already occupies.
-- **Reconciliation** (every run, after fulfillment): fetch each source's
-  cached `view_supply_chains` (which carries `max_supply_chains` =
-  Trade Ministry effective level x 3), then:
-  1. Candidate list: for each desired chain, the **absolute target
-     value** is its summed rate; the **percent change** is
-     `abs(rate - current) / current x 100` against the matching
-     existing chain's `resource_hour` (`100` when no existing chain -
-     new chains always qualify).
-  2. **Desired List**: per source, keep only the N largest
-     absolute-value (rate) chains, N = `max_supply_chains` from that
-     source's view.
-  3. Discard any chain with less than 10% change.
-  4. **Action List**: sort the remainder by percent change, keep the top
-     10. At most 10 chain mutations happen per run (worst case, all 10
-     are delete+create pairs = 20 RPCs; same-target changes are a single
-     update RPC).
-  5. Apply each action: an existing chain for the source/target/resource
-     is `update_supply_chain`-ed in place (targets are immutable on the
-     server - `update_supply_chain` accepts only `resource_type` and
-     `resource_hour`, no `target_id`, verified in the clone's
-     `RPC/Building/Trade.pm`); a new chain is created if the source
-     holds fewer than `max_supply_chains` existing chains; otherwise a
-     replacement is chosen from that source's existing chains whose
-     (target, resource) is NOT in the Desired List - prioritizing chains
-     carrying the same resource, then the highest `resource_hour` - and
-     updated in place when its target already matches the new chain's
-     target, else deleted and recreated with the new target/resource/
-     rate. Views are tracked locally across the pass so slot counts
-     stay accurate without re-fetch RPCs.
+- **Generation model** (per body, per resource type): the amount of
+  food and ore generated on a planet is determined by **summing the
+  output of individual producer buildings** - per-building rates from
+  the cached `Client::building_stats_for_level` (one read per
+  building+level), never from raw category totals alone.
+  - Food types per producer come from a **lookup table** (building
+    name -> food types, as in `show_foods.pl`); a producer's
+    `food_hour` splits evenly across its types (the LCOT plans make
+    six foods each). A food type's gross rate is the sum of the
+    per-building contributions to it.
+  - Ore producers contribute their per-building `ore_hour` to the
+    body's gross total; the split across ore types is **proportional
+    to the body's ore densities**
+    (`per-type = ore_hour x density[type] / sum(densities)`, the
+    server's own Planet.pm formula). Active excavator streams
+    (`view_excavators`) add on top, per their own bodies' ore maps.
+  - The cached `food_hour`/`ore_hour` category totals stay
+    authoritative for the net magnitude (affinity, efficiency): the
+    building sums fix the per-type shares, and the profile is scaled
+    to the category total when they disagree - exactly the ratio
+    `show_foods.pl` prints.
+  - Water/energy/waste come directly from `*_hour`.
+- **Balancing feeds an in-memory desired set**: each run computes the
+  generation model above per body, adjusts it for existing chain flows
+  (in/out rates x percent), then adds a desired chain (purpose
+  `balance`) from the largest-surplus body to the largest-deficit
+  body per resource type, skipping targets above 90% of that
+  category's storage.
+- **Rates are multiples of 100/h**: the raw spread `int(delta / 2)`
+  rounds **down** to a multiple of 100. A spread that rounds to zero
+  (delta < 200/h) produces **no chain at all** - sub-100/h imbalances
+  are noise, not work. The quanta also obsolete the classic
+  minimum-change guard: **no percent-change filter exists**, because
+  every nonzero candidate distance is already at least 100/h (never
+  trivial), and a desired rate recomputed at the same multiple is
+  exactly zero distance (never a candidate).
+- **Never drive a planet's net negative**: a desired rate is capped at
+  the source body's net generation of that resource (native plus
+  incoming minus its other outgoing chains), rounded down to a
+  multiple of 100; a cap that floors below 100/h produces no chain.
+  The guard applies to every rate the mutation pass sets, so at no
+  point does a chain leave a planet's net production of its resource
+  below zero.
+- **Mutation pass** (only when `--update N` is passed; a plain run is
+  report-only): fetch each source's cached `view_supply_chains`
+  (which carries `max_supply_chains` = Trade Ministry effective level
+  x 3), then:
+  1. Candidate list: for each desired chain, `current` is the matching
+     existing chain's `resource_hour` (0 if none); the **distance** is
+     `abs(desired - current)`. Already-conformed chains (zero
+     distance) drop out.
+  2. **Desired List**: per source, keep only the
+     `max_supply_chains` largest-rate chains from that source's
+     view.
+  3. **Action List**: sort by distance descending and keep at most the
+     `--update N` chains whose desired rate is furthest from the
+     current rate - at most N mutations (worst case, all delete+create
+     pairs = 2N RPCs; same-target changes are a single update RPC).
+  4. Apply each action: an existing chain for the source/target/
+     resource is `update_supply_chain`-ed in place (targets are
+     immutable on the server - `update_supply_chain` accepts only
+     `resource_type` and `resource_hour`, no `target_id`, verified in
+     the clone's `RPC/Building/Trade.pm`); a new chain is created if
+     the source holds fewer than `max_supply_chains` existing chains;
+     otherwise a replacement is chosen from that source's existing
+     chains whose (target, resource) is NOT in the Desired List -
+     prioritizing chains carrying the same resource, then the highest
+     `resource_hour` - and updated in place when its target already
+     matches the new chain's target, else deleted and recreated with
+     the new target/resource/rate. Views are tracked locally across
+     the pass so slot counts stay accurate without re-fetch RPCs.
 - **Duty ships are never managed by the script.** No
   `add_fleet_to_supply_duty`/`remove_supply_fleet` calls, no
   percent-transferred loops, no balance-rate trimming for capacity:
   staffing chains is the operator's responsibility.
-  `percent_transferred` below 100 simply means a chain moves slower than
-  its rate until more/bigger duty ships are parked on the source.
+  `percent_transferred` below 100 simply means a chain moves slower
+  than its rate until more/bigger duty ships are parked on the source.
 - Chains the desired set no longer mentions are left alone (rates and
   all) unless picked as a replacement candidate; there is no separate
-  restore-to-balance-rate, shedding, or registry-adoption pass. The
-  persistent `trade_chain_registry` (Client misc cache) records a
-  purpose (`mission` or `balance`, mission ids) for every chain the
-  Client wrappers create, purely for observability.
+  shedding, normalization, or registry-adoption pass - a legacy chain
+  at an odd rate persists until it loses a replacement contest. The
+  persistent `trade_chain_registry` (Client misc cache) records the
+  purpose (`balance`) for every chain the Client wrappers create,
+  purely for observability.
 - Excluded bodies (abandonments) are invisible: never sources or
-  targets of desired-set entries, never balance endpoints.
+  targets of balance chains.
 
 ## Server-side facts this design depends on
 
@@ -100,12 +127,12 @@ server.)
   advance lazily on RPC access). Targets must be own colonies (or
   alliance stations); not self; targets are immutable (redirect =
   delete + recreate). Chain slots: `Trade Ministry effective_level x 3`
-  per source. `percent_transferred` is one shared figure for all chains
-  from a body: `sum(hold x speed of duty ships) / sum(2 x distance x
-  resource_hour)` x 100 - duty ships are pooled (task `Supply Chain`,
-  docked in place, never fly), so ship capacity serves every chain on
-  that body at once. A dry source stalls the chain (flag `stalled`,
-  auto-resume). Mutations:
+  per source. `percent_transferred` is one shared figure for all
+  chains from a body: `sum(hold x speed of duty ships) / sum(2 x
+  distance x resource_hour)` x 100 - duty ships are pooled (task
+  `Supply Chain`, docked in place, never fly), so ship capacity serves
+  every chain on that body at once. A dry source stalls the chain
+  (flag `stalled`, auto-resume). Mutations:
   `create_supply_chain(trade_id, target_id, resource_type, resource_hour)`,
   `update_supply_chain(trade_id, chain_id, resource_type?, resource_hour?)`,
   `delete_supply_chain(trade_id, chain_id)`, all returning the fresh
@@ -120,26 +147,29 @@ server.)
   `density[type] x ore_hour / sum(densities)` (Planet.pm recalc), with
   the per-body 20-type `ore` density map riding the cached body status;
   food buildings produce `X_production x prod_rate^(level-1) x
-  efficiency x farming_bonus` per their clone class constants.
+  efficiency x farming_bonus` per their clone class constants - the
+  same figures a building's `get_stats_for_level` returns, which is
+  what the per-building sums use.
 - RPC limits: ~2500/day, 1010 on exceed. `Client::call` short-circuits
   on the cached `rpc_limit` flag.
 
 ## Client support (already in `Client.pm` - kept)
 
+- `Client::building_stats_for_level(url, building_id, level)` caches
+  `get_stats_for_level` (`building_stats` cache, keyed by building +
+  level) - the per-building rate source for the generation model.
 - `Client::supply_chains(body_id)` caches `trade/view_supply_chains`
   (~1 h, invalidated by every chain mutator).
 - `Client::create/update/delete_supply_chain` wrap the mutation RPCs,
   invalidate the view cache, and register each created chain in the
-  persistent `trade_chain_registry` (chain_id -> purpose, mission ids,
-  endpoints) for observability.
+  persistent `trade_chain_registry` (chain_id -> purpose, endpoints)
+  for observability.
 - `Client::add_ship_to_supply_duty` / `remove_supply_fleet` wrap the
   duty RPCs (kept available even though the management design never
   calls them; `dans_dory.pl` uses the add wrapper).
 - Chain deliveries shift the target's stores hourly, so
   `Client::trade_stored_resources`' 30-minute snapshot TTL naturally
-  covers them; a half-TTL of chain rate is noise at mission scales, and
-  a premature completion attempt bounces off the server's 1013
-  feedback loop.
+  covers them; a half-TTL of chain rate is noise at balancing scales.
 
 ## Edge cases
 
@@ -153,14 +183,14 @@ server.)
   best victim - same resource first, then the highest transfer rate -
   among existing chains not in the Desired List; if every slot is
   desired, the extra action is silently dropped this run.
-- Balance flow targeting: only one balance desired chain per resource
-  type (largest-surplus -> largest-deficit) per run; a mission desired
-  chain on the same source|target|resource absorbs the key and the
-  balance half is skipped. Targets above 90% of a category's storage
-  are never balance targets.
+- Balance flow targeting: exactly one desired chain per resource type
+  (largest-surplus -> largest-deficit) per run; targets above 90% of
+  a category's storage are never balance targets; a spread below the
+  100/h rounding floor adds nothing (the imbalance waits until it
+  grows).
 - An excluded body disappears entirely (abandonment completes): the
-  name resolves to nothing, warns, and is ignored; desired-set entries
-  never reference it, and a lingering existing chain to it can only be
+  name resolves to nothing, warns, and is ignored; no balance chain
+  references it, and a lingering existing chain to it can only be
   displaced by the replacement algorithm.
 
 ## Files

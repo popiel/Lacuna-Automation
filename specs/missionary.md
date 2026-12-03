@@ -21,8 +21,8 @@ and liquidate the surplus:
 - Accumulate at least 9 copies of each LCOT plan letter (A-I); offer copies
   beyond 6 for sale on the Subspace Transporter (SST) market at 20 essentia
   each.
-- Supply chain management (mission haul chains, empire balancing,
-  end-of-run reconciliation) is **no longer part of missionary.pl**: it is
+- Supply chain management (empire resource balancing and its
+  reconciliation pass) is **no longer part of missionary.pl**: it is
   specified separately in `specs/cargomaster.md` and builds on the
   supply-chain support kept in `Client.pm`.
 
