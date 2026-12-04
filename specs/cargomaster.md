@@ -31,9 +31,19 @@ exists in `Client.pm` and is kept there.
   output of individual producer buildings** - per-building rates from
   the cached `Client::building_stats_for_level` (one read per
   building+level), never from raw category totals alone. Producers
-  are identified data-driven, not by name: any building whose stats
-  report `food_hour`/`ore_hour` > 0 is a food/ore producer, covering
-  Mine, Mining Ministry, the LCOT plans, and Beach permanents alike.
+  are identified data-driven, not by name, in two tiers: a
+  **per-type verdict** (`Client::building_type_verdict`, keyed by
+  building `url`, shared across bodies, recorded by
+  `Client::record_building_type_verdict` from the first instance's
+  stats - producer verdicts permanent, non-producer verdicts
+  expiring after 30 days) gates the per-instance scan, so a
+  non-producer type costs one probe per type, never one call per
+  instance per level. A building whose stats report
+  `food_hour`/`ore_hour` > 0 is a food/ore producer, covering Mine,
+  Mining Ministry, the LCOT plans, and Beach permanents alike.
+  Instance-dynamic types - the Ore Ministry, whose output depends on
+  its mining platforms - are always scanned (`%ALWAYS_SCAN_URLS`):
+  a verdict learned from one instance never skips another.
   - Food types per producer come from a **lookup table** (building
     name -> food types, as in `show_foods.pl`); a producer's
     `food_hour` splits evenly across its types (the LCOT plans make
@@ -48,15 +58,22 @@ exists in `Client.pm` and is kept there.
     (`per-type = ore_hour x density[type] / sum(densities)`, the
     server's own Planet.pm formula). Active excavator streams
     (`view_excavators`) add on top, per their own bodies' ore maps.
-  - The cached `food_hour`/`ore_hour` category totals stay
-    authoritative for the net magnitude (affinity, efficiency): the
+  - **`*_hour` are net figures**: the body summary's `water_hour`,
+    `energy_hour`, `waste_hour`, `food_hour`, and `ore_hour` already
+    include supply-chain flows (the server shifts production on both
+    ends at every planet tick), so they are the **after-chain**
+    values. **Native** (before chains) is derived by adding outgoing
+    and subtracting incoming chain effects back. The category totals
+    stay authoritative for the magnitude (affinity, efficiency): the
     building sums fix the per-type shares, and the profile is scaled
-    to the category total when they disagree - exactly the ratio
-    `show_foods.pl` prints.
-  - Water/energy/waste come directly from `*_hour`.
+    to the flow-corrected native total when they disagree - exactly
+    the ratio `show_foods.pl` prints.
+  - Water/energy/waste: native = `*_hour` + outgoing - incoming
+    chain effects; after chains = `*_hour`.
 - **Balancing feeds an in-memory desired set**: each run computes the
-  generation model above per body, adjusts it for existing chain flows
-  (in/out rates x percent), then adds a desired chain (purpose
+  generation model above per body (the after-chain net is native
+  minus outgoing plus incoming chain effects, per type, at
+  `resource_hour x percent`), then adds a desired chain (purpose
   `balance`) from the largest-surplus body to the largest-deficit
   body per resource type, skipping targets above 90% of that
   category's storage.
@@ -129,9 +146,11 @@ The default mode - every run prints it, with or without `--update`:
   rates**; the type lines under ore and food carry the **individual
   generation rates**.
 - Every line shows both figures on the same line: **native**
-  production (building sums for food/ore, `*_hour` for the rest,
-  before chains) and **after-chain** net (native minus outgoing plus
-  incoming chain flows, at `resource_hour x percent`).
+  production (before chains: building sums for food/ore scaled to the
+  flow-corrected totals; `*_hour` plus outgoing minus incoming for
+  water/energy/waste) and **after-chain** net (native minus outgoing
+  plus incoming chain effects, percent capped at 100 - which for the
+  category totals is exactly the body summary's `*_hour`).
 - Water, energy, and waste are single-type categories and appear only
   as the category line; ore and food list every produced type, plus
   types a chain touches (native 0, after chains > 0); types with no
@@ -148,12 +167,43 @@ The default mode - every run prints it, with or without `--update`:
         gold:    native    1250/h, after chains   1050/h
         bauxite: native    1750/h, after chains   1750/h
       food:   native    3000/h, after chains   2600/h
-        algae:   native     900/h, after chains    700/h
+        algae:   native    900/h, after chains    700/h
+
+### Chains report (only with `--show-chains`)
+
+Appended after the standard report, one block per body in name order:
+
+    Overlook: fulfillment 100% (5 of 15 slots)
+      algae   -> Friendly at 300/h
+      wheat   -> Friendly at 120/h
+      bauxite -> Friendly at   50/h
+      gold    -> Friendly at 100/h, stalled
+      water   -> Secret   at 200/h
+
+- **Fulfillment** is the body's `percent_transferred` - a duty-ship
+  capacity ratio the server shares across every chain of a body -
+  capped at 100 for display; the raw figure shows as
+  `(capacity N%)` when above 100. Slot usage is `(N of M)` from
+  `max_supply_chains` (Trade Ministry level x 3, default 15).
+- Rows are the body's outgoing chains, grouped by **target name**,
+  then by **resource category** (food, ore, water, energy, waste -
+  the category from `type_category`, populated by the scan), then
+  by type name, with chain id as the hidden tie-breaker. Target
+  names come from the chain payload, so unscanned targets display
+  fine. No extra RPC: the section formats the scan's
+  `view_supply_chains` data.
+- Resource, target, and rate pad to the body block's widest values
+  (rate right-aligned) so the columns line up; stalled chains are
+  marked.
+- A body with a Trade Ministry but no chains prints `no chains`;
+  without one, `no chains (no Trade Ministry)`. `--quiet`
+  suppresses the section. Purely informational: works with or
+  without `--update`, reflecting the scan-time view.
 
 ## CLI
 
 Usage: `./run_perl.sh cargomaster.pl [--body Name] [--exclude-body Name]
-[--update N]`
+[--update N] [--show-chains]`
 
 - `--body` / `-b`: repeatable; restrict to named colonies (default
   all colonies).
@@ -164,14 +214,18 @@ Usage: `./run_perl.sh cargomaster.pl [--body Name] [--exclude-body Name]
   the desired-rate-furthest-from-current first, are conformed
   (update-in-place, create, or replace). Omitted: **report-only**,
   zero chain mutations.
+- `--show-chains`: append the chains report - every active outgoing
+  chain per body (target, resource, rate, stalled) grouped by target
+  then resource category, with each body's fulfillment percentage.
+  Works with or without `--update`.
 - `--debug` (repeatable), `--quiet`, `--config file`, `--help` as
   usual.
 
 The script is built as a class: `Cargomaster->new(client => ...,
-out => ..., args => { update, bodies, exclude })` receives a Client
-instance, an output wrapper (with `emit`/`emit_debug`), and the parsed
-CLI arguments; every run method lives on the instance, so tests
-inject fakes and no state leaks between them. Only the constant
+out => ..., args => { update, bodies, exclude, show_chains })` receives
+a Client instance, an output wrapper (with `emit`/`emit_debug`), and
+the parsed CLI arguments; every run method lives on the instance, so
+tests inject fakes and no state leaks between them. Only the constant
 lookup tables (the building -> food table) are package globals.
 
 ## Server-side facts this design depends on
@@ -192,7 +246,12 @@ server.)
   chains from a body: `sum(hold x speed of duty ships) / sum(2 x
   distance x resource_hour)` x 100 - duty ships are pooled (task
   `Supply Chain`, docked in place, never fly), so ship capacity serves
-  every chain on that body at once. A dry source stalls the chain
+  every chain on that body at once. It is a capacity **ratio, not a
+  bound percentage**: an overstaffed source shows figures above 100
+  (e.g. 3978), and the effective shift never exceeds the chain's own
+  `resource_hour` - treat it as capped at 100. The body summary's
+  `*_hour` fields are therefore **net of chain flows**. A dry source
+  stalls the chain
   (flag `stalled`, auto-resume). Mutations:
   `create_supply_chain(trade_id, target_id, resource_type, resource_hour)`,
   `update_supply_chain(trade_id, chain_id, resource_type?, resource_hour?)`,
@@ -212,13 +271,22 @@ server.)
   same figures a building's `get_stats_for_level` returns, which is
   what the per-building sums use.
 - RPC limits: ~2500/day, 1010 on exceed. `Client::call` short-circuits
-  on the cached `rpc_limit` flag.
+  on the cached `rpc_limit` flag. The type-verdict layer keeps the
+  stat scan cheap: the first pass costs one `get_stats_for_level` per
+  distinct type (plus one per producer instance+level), and the
+  whole-body `building_stats` invalidation after an Ore Refinery /
+  Oversight Ministry upgrade only re-fetches producer rates.
 
 ## Client support (already in `Client.pm` - kept)
 
 - `Client::building_stats_for_level(url, building_id, level)` caches
   `get_stats_for_level` (`building_stats` cache, keyed by building +
   level) - the per-building rate source for the generation model.
+- `Client::building_type_verdict(url)` /
+  `Client::record_building_type_verdict(url, stats_building)` cache
+  the per-type producer verdict (`producer_types` cache, keyed by
+  the sanitized building `url`, shared across bodies); non-producer
+  verdicts carry a 30-day TTL so an odd probe self-heals.
 - `Client::supply_chains(body_id)` caches `trade/view_supply_chains`
   (~1 h, invalidated by every chain mutator).
 - `Client::create/update/delete_supply_chain` wrap the mutation RPCs,

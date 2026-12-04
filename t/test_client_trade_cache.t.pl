@@ -297,6 +297,25 @@ sub chain_view {
   return { supply_chains => [ @chains ], max_supply_chains => 15 };
 }
 
+subtest 'cache paths name the server host' => sub {
+  plan tests => 4;
+  my ($client, $dir) = test_client();
+  (my $root = $dir) =~ s/\\/\//g;
+  for my $case (
+    [ 'https://test1.lacunaexpanse.com',      'TestEmp_test1' ],
+    [ 'https://meanjin-one.tlecommunity.com', 'TestEmp_meanjin-one' ],
+  ) {
+    my ($uri, $prefix) = @$case;
+    local $client->{uri} = $uri;
+    (my $chains = $client->_cache_path('supply_chains', 577083)) =~ s/\\/\//g;
+    is($chains, "$root/$prefix/body/577083/supply_chains",
+       "supply chains cache under body/<id>/supply_chains ($uri)");
+    (my $status = $client->_cache_path('body_status', 577083)) =~ s/\\/\//g;
+    is($status, "$root/$prefix/body/577083/status",
+       "the host takes its own path segment, never the id slot ($uri)");
+  }
+};
+
 subtest 'supply chain wrappers' => sub {
   plan tests => 17;
   my ($client) = test_chain_client(

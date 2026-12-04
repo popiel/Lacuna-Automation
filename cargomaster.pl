@@ -27,7 +27,7 @@ autoflush STDERR 1;
 
 package Cargomaster;
 
-use List::Util qw(min sum);
+use List::Util qw(min max sum);
 
 # Building name -> food types produced.  The constant lookup table from
 # show_foods.pl; a producer's food_hour splits evenly across its types.
@@ -64,22 +64,45 @@ our %FOOD_BUILDING_TYPES = (
   "Lost City of Tyleon (A)",   [qw(burger syrup soup chip shake pie)],
 );
 
+# The universe of food type names (values of the producer table) - used
+# to classify chain resource types without a body scan.
+my %FOOD_TYPES = map { $_ => 1 } map { @$_ } values %FOOD_BUILDING_TYPES;
+
+# Building urls whose output is instance-dynamic rather than a class
+# constant (the Ore Ministry's production depends on its mining
+# platforms and ships).  They are always stat-scanned: a per-type
+# verdict learned from one instance must never skip another.
+our %ALWAYS_SCAN_URLS = (
+  "/oreministry" => 1,
+);
+
+# Chain listing order for --show-chains: within one target's group the
+# categories sort food first, then ore, then water/energy/waste.
+our %CHAIN_CATEGORY_RANK = (
+  food   => 0,
+  ore    => 1,
+  water  => 2,
+  energy => 3,
+  waste  => 4,
+);
+
 sub new {
   my ($class, %args) = @_;
   my $cli = $args{args} || {};
   Carp::croak("Cargomaster->new requires a client") unless $args{client};
   Carp::croak("Cargomaster->new requires an output wrapper") unless $args{out};
   my $self = bless {
-    client    => $args{client},
-    out       => $args{out},
-    update    => ($cli->{update} || 0) + 0,
-    bodies    => $cli->{bodies}  || [],
-    exclude   => $cli->{exclude} || [],
-    excluded  => {},
-    planets   => {},
-    body      => {},
-    views     => {},
-    desired   => {},
+    client       => $args{client},
+    out          => $args{out},
+    update       => ($cli->{update} || 0) + 0,
+    show_chains  => ($cli->{show_chains} || 0) + 0,
+    bodies       => $cli->{bodies}  || [],
+    exclude      => $cli->{exclude} || [],
+    excluded     => {},
+    planets      => {},
+    body         => {},
+    views        => {},
+    desired      => {},
     type_category => {},
   }, $class;
   return $self;
@@ -91,6 +114,7 @@ sub run {
   return unless $body_ids;
   $self->scan_bodies($body_ids);
   $self->report;
+  $self->report_chains if $self->{show_chains};
   $self->{desired} = $self->build_desired;
   $self->mutation_pass($self->{desired}) if $self->{update} > 0;
   return $self->{desired};
@@ -160,29 +184,73 @@ sub scan_bodies {
       my $view = $self->{client}->supply_chains($body_id);
       $self->{views}{$body_id} = $view if $view;
     }
-    my ($native, $category) = $self->native_rates($body_id, $buildings, $status);
     $self->{body}{$body_id} = {
-      name     => $self->{planets}{$body_id} || $body_id,
-      trade_id => $trade ? $trade->{id} : undef,
-      status   => $status,
-      native   => $native,
-      category => $category,
+      body_id   => $body_id,
+      name      => $self->{planets}{$body_id} || $body_id,
+      trade_id  => $trade ? $trade->{id} : undef,
+      status    => $status,
+      buildings => $buildings,
     };
+  }
+  $self->compute_chain_flows;
+  for my $body_id (@$body_ids) {
+    my $data = $self->{body}{$body_id};
+    my ($native, $category) = $self->native_rates($data);
+    $data->{native}   = $native;
+    $data->{category} = $category;
     $self->{type_category}{$_} = $category->{$_} for keys %$category;
   }
   $self->apply_chains;
   return;
 }
 
+# The body summary's *_hour fields are net of chain flows (the server
+# shifts production on both ends at every tick).  Chain effects are
+# gathered first so natives can be derived by adding them back, and
+# percent_transferred is a duty-ship capacity ratio that may exceed
+# 100 - the effective shift never exceeds the chain's own rate.
+sub compute_chain_flows {
+  my $self = shift;
+  for my $data (values %{ $self->{body} }) {
+    $data->{flow} = { out => {}, in => {}, raw_out => {}, raw_in => {} };
+  }
+  for my $source_id (keys %{ $self->{views} }) {
+    my $source = $self->{body}{$source_id} or next;
+    for my $chain (@{ $self->{views}{$source_id}{supply_chains} || [] }) {
+      my $type = $chain->{resource_type};
+      next unless defined $type && length $type;
+      my $rate = $chain->{resource_hour} || 0;
+      my $pct = $chain->{percent_transferred};
+      $pct = 100 unless defined $pct;
+      $pct = 100 if $pct > 100;
+      my $effective = $rate * ($pct / 100);
+      $source->{flow}{out}{$type}     += $effective;
+      $source->{flow}{raw_out}{$type} += $rate;
+      my $cat = ($type =~ /^(?:water|energy|waste)\z/) ? $type
+              : ($FOOD_TYPES{$type} ? 'food' : 'ore');
+      $self->{type_category}{$type} = $cat;
+      my $target_id = $chain->{body}{id};
+      next unless defined $target_id;
+      my $target = $self->{body}{$target_id} or next;
+      $target->{flow}{in}{$type}     += $effective;
+      $target->{flow}{raw_in}{$type} += $rate;
+    }
+  }
+  return;
+}
+
 sub native_rates {
-  my ($self, $body_id, $buildings, $status) = @_;
+  my ($self, $data) = @_;
+  my $status = $data->{status};
+  my $flow = $data->{flow};
   my (%native, %category);
   for my $cat (qw(water energy waste)) {
-    $native{$cat} = ($status && $status->{"${cat}_hour"}) || 0;
+    my $net = ($status && $status->{"${cat}_hour"}) || 0;
+    $native{$cat} = $net + ($flow->{out}{$cat} || 0) - ($flow->{in}{$cat} || 0);
     $category{$cat} = $cat;
   }
 
-  my $rows = ($buildings && $buildings->{buildings}) || {};
+  my $rows = ($data->{buildings} && $data->{buildings}{buildings}) || {};
   my @tyleon = grep { (($rows->{$_}{name} || '') =~ /Tyleon/) } keys %$rows;
   my $tyleon_min = @tyleon ? min(map { $rows->{$_}{level} || 0 } @tyleon) : undef;
 
@@ -192,10 +260,16 @@ sub native_rates {
     my $row = $rows->{$id};
     my $level = $row->{level} || next;
     next unless $level > 0;
+    my $url = $row->{url};
+    if ($url && !$ALWAYS_SCAN_URLS{$url}) {
+      my $verdict = $self->{client}->building_type_verdict($url);
+      next if $verdict && !($verdict->{food} || $verdict->{ore});
+    }
     my $stats_level
       = (($row->{name} || '') =~ /Tyleon/) && defined $tyleon_min ? $tyleon_min : $level;
-    my $stats = $self->{client}->building_stats_for_level($row->{url}, $id, $stats_level);
+    my $stats = $self->{client}->building_stats_for_level($url, $id, $stats_level);
     my $sb = $stats && $stats->{building} or next;
+    $self->{client}->record_building_type_verdict($url, $sb);
     my $food_rate = $sb->{food_hour} || 0;
     if ($food_rate > 0) {
       my $types = $FOOD_BUILDING_TYPES{ $row->{name} };
@@ -209,14 +283,26 @@ sub native_rates {
     $ore_gross += $ore_rate if $ore_rate > 0;
   }
 
+  my $food_flow = 0;
+  for my $type (keys %{ $flow->{out} }, keys %{ $flow->{in} }) {
+    next unless $FOOD_TYPES{$type};
+    $food_flow += ($flow->{out}{$type} || 0) - ($flow->{in}{$type} || 0);
+  }
   my $food_hour = $status ? $status->{food_hour} : undef;
   if (%food_share) {
-    my $factor = defined $food_hour ? $food_hour / $food_gross : 1;
+    my $total = defined $food_hour ? $food_hour + $food_flow : $food_gross;
+    my $factor = $food_gross ? $total / $food_gross : 0;
     $native{$_} = $food_share{$_} * $factor for keys %food_share;
   }
 
+  my $ore_flow = 0;
+  for my $type (keys %{ $flow->{out} }, keys %{ $flow->{in} }) {
+    next if $type =~ /^(?:water|energy|waste)\z/;
+    next if $FOOD_TYPES{$type};
+    $ore_flow += ($flow->{out}{$type} || 0) - ($flow->{in}{$type} || 0);
+  }
   my $ore_hour = $status ? $status->{ore_hour} : undef;
-  my $magnitude = defined $ore_hour ? $ore_hour : $ore_gross;
+  my $magnitude = defined $ore_hour ? $ore_hour + $ore_flow : $ore_gross;
   my $densities = ($status && $status->{ore}) || {};
   my $density_total = sum(values %$densities);
   if ($magnitude && $density_total) {
@@ -225,7 +311,7 @@ sub native_rates {
       $category{$type} = 'ore';
     }
   }
-  my $excav = $self->excavator_rates($body_id);
+  my $excav = $self->excavator_rates($data->{body_id});
   for my $type (keys %$excav) {
     $native{$type} += $excav->{$type};
     $category{$type} = 'ore';
@@ -256,30 +342,24 @@ sub excavator_rates {
 sub apply_chains {
   my $self = shift;
   for my $data (values %{ $self->{body} }) {
-    $data->{net}     = { %{ $data->{native} } };
-    $data->{raw_net} = { %{ $data->{native} } };
-    $data->{category} = { %{ $data->{category} } };
-  }
-  for my $source_id (keys %{ $self->{views} }) {
-    my $source = $self->{body}{$source_id} or next;
-    for my $chain (@{ $self->{views}{$source_id}{supply_chains} || [] }) {
-      my $type = $chain->{resource_type};
-      next unless defined $type && length $type;
-      my $rate = $chain->{resource_hour} || 0;
-      my $pct = (($chain->{percent_transferred} // 100) / 100);
-      my $cat = ($self->{type_category}{$type}
-                 || ($type =~ /^(?:water|energy|waste)\z/ && $type) || undef);
-      $self->{type_category}{$type} = $cat if $cat;
-      $source->{category}{$type} = $cat if $cat;
-      $source->{net}{$type}     -= $rate * $pct;
-      $source->{raw_net}{$type} -= $rate;
-      my $target_id = $chain->{body}{id};
-      next unless defined $target_id;
-      my $target = $self->{body}{$target_id} or next;
-      $target->{category}{$type} = $cat if $cat;
-      $target->{net}{$type}     += $rate * $pct;
-      $target->{raw_net}{$type} += $rate;
+    my $native = $data->{native};
+    my $flow = $data->{flow};
+    my (%net, %raw_net, %types);
+    $types{$_} = 1 for keys %$native;
+    $types{$_} = 1 for keys %{ $flow->{out} }, keys %{ $flow->{in} };
+    for my $type (keys %types) {
+      $net{$type}
+        = ($native->{$type} || 0)
+          - ($flow->{out}{$type} || 0) + ($flow->{in}{$type} || 0);
+      $raw_net{$type}
+        = ($native->{$type} || 0)
+          - ($flow->{raw_out}{$type} || 0) + ($flow->{raw_in}{$type} || 0);
+      if (!defined($data->{category}{$type}) && defined $self->{type_category}{$type}) {
+        $data->{category}{$type} = $self->{type_category}{$type};
+      }
     }
+    $data->{net}     = \%net;
+    $data->{raw_net} = \%raw_net;
   }
   return;
 }
@@ -341,6 +421,76 @@ sub type_label_width {
     $width = $len if $len > $width;
   }
   return $width || 1;
+}
+
+sub report_chains {
+  my $self = shift;
+  my @ids = sort {
+    ($self->{body}{$a}{name} || $a) cmp ($self->{body}{$b}{name} || $b)
+  } keys %{ $self->{body} };
+  for my $body_id (@ids) {
+    my $data = $self->{body}{$body_id};
+    my $view = $self->{views}{$body_id};
+    unless ($view) {
+      $self->{out}->emit("$data->{name}: no chains (no Trade Ministry)");
+      next;
+    }
+    my @chains = @{ $view->{supply_chains} || [] };
+    unless (@chains) {
+      $self->{out}->emit("$data->{name}: no chains");
+      next;
+    }
+    my $pct = max(map { ($_->{percent_transferred} || 0) } @chains);
+    my $capacity = $pct > 100 ? sprintf(" (capacity %d%%)", $pct) : "";
+    my $max = $view->{max_supply_chains} || 15;
+    $self->{out}->emit(sprintf("%s: fulfillment %d%%%s (%d of %d slots)",
+                               $data->{name}, min($pct, 100), $capacity,
+                               scalar @chains, $max));
+    $self->{out}->emit($_) for $self->format_chain_lines(\@chains);
+  }
+  return;
+}
+
+# The body's outgoing chains as aligned rows: grouped by target name,
+# then by resource category (food, ore, water, energy, waste), then by
+# type, with chain id as the hidden tie-breaker.  Resource, target, and
+# rate pad to the body's widest values so the columns line up.
+sub format_chain_lines {
+  my ($self, $chains) = @_;
+  my %rank = %CHAIN_CATEGORY_RANK;
+  my @sorted = map { $_->[1] }
+    sort {
+      $a->[0] cmp $b->[0] || $a->[2] <=> $b->[2]
+        || $a->[3] cmp $b->[3] || $a->[4] <=> $b->[4]
+    }
+    map {
+      my $type = $_->{resource_type} || '';
+      my $cat = $self->{type_category}{$type} || 'ore';
+      my $target = $_->{body} || {};
+      [ ($target->{name} || $target->{id} || 0) . "",
+        $_,
+        $rank{$cat} // $rank{ore},
+        $type,
+        $_->{id} || 0 ];
+    } @$chains;
+  my ($res_w, $tgt_w, $rate_w) = (0, 0, 0);
+  for my $chain (@sorted) {
+    my $target = $chain->{body} || {};
+    my $res_len = length($chain->{resource_type} || '');
+    my $tgt_len = length("" . ($target->{name} || $target->{id} || 0));
+    my $rate_len = length("" . ($chain->{resource_hour} || 0));
+    $res_w = $res_len if $res_len > $res_w;
+    $tgt_w = $tgt_len if $tgt_len > $tgt_w;
+    $rate_w = $rate_len if $rate_len > $rate_w;
+  }
+  return map {
+    my $target = $_->{body} || {};
+    sprintf("  %-*s -> %-*s at %*d/h%s",
+            $res_w, ($_->{resource_type} || ''),
+            $tgt_w, ("" . ($target->{name} || $target->{id} || 0)),
+            $rate_w, ($_->{resource_hour} || 0),
+            ($_->{stalled} ? ", stalled" : ""));
+  } @sorted;
 }
 
 sub build_desired {
@@ -558,6 +708,7 @@ Usage: $0 [--body Name] [options]
   --exclude-body / -x
                     Body invisible to balancing (repeatable; still reported)
   --update N       Conform up to N supply chains (default 0: report only)
+  --show-chains    List active chains and fulfillment per planet
   --debug   / -d   Print debug information (repeatable for more)
   --quiet          Suppress routine output; errors still print
   --help           Show this help
@@ -567,6 +718,7 @@ END
 sub main {
   my $config = "config.json";
   my $update = 0;
+  my $show_chains = 0;
   my $debug  = 0;
   my $quiet  = 0;
   my $help   = 0;
@@ -576,6 +728,7 @@ sub main {
     "body|b=s"         => \@bodies,
     "exclude-body|x=s" => \@exclude,
     "update=i"         => \$update,
+    "show-chains"      => \$show_chains,
     "debug+"           => \$debug,
     "quiet"            => \$quiet,
     "help"             => \$help,
@@ -586,7 +739,8 @@ sub main {
   Cargomaster->new(
     client => $client,
     out    => $out,
-    args   => { update => $update, bodies => \@bodies, exclude => \@exclude },
+    args   => { update => $update, show_chains => $show_chains,
+                bodies => \@bodies, exclude => \@exclude },
   )->run;
   return;
 }

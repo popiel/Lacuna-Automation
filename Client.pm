@@ -722,6 +722,39 @@ sub building_stats_for_level {
   return $result;
 }
 
+sub _producer_type_key {
+  my ($self, $url) = @_;
+  return unless defined $url;
+  (my $key = $url) =~ s{^/}{};
+  $key =~ s{\W}{_}g;
+  return $key;
+}
+
+sub building_type_verdict {
+  my ($self, $url) = @_;
+  my $key = $self->_producer_type_key($url);
+  return unless defined $key;
+  return $self->cache_read( type => 'producer_types', id => $key );
+}
+
+sub record_building_type_verdict {
+  my ($self, $url, $building) = @_;
+  my $key = $self->_producer_type_key($url);
+  return unless defined $key && ref($building) eq 'HASH';
+  my $verdict = {
+    food => (($building->{food_hour} || 0) > 0) ? 1 : 0,
+    ore  => (($building->{ore_hour}  || 0) > 0) ? 1 : 0,
+  };
+  my %args = (
+    type => 'producer_types',
+    id   => $key,
+    data => $verdict,
+  );
+  $args{invalid} = time() + 30 * 86400 unless $verdict->{food} || $verdict->{ore};
+  $self->cache_write(%args);
+  return $verdict;
+}
+
 sub find_building {
   my $self  = shift;
   my $where = shift;
@@ -1511,8 +1544,7 @@ sub trade_arrivals {
 sub supply_chains {
   my $self = shift;
   my $body_id = shift;
-  my $id = "supply_chains_$body_id";
-  my $result = $self->cache_read( type => 'misc', id => $id );
+  my $result = $self->cache_read( type => 'supply_chains', id => $body_id );
   return $result if $result;
   my ($trade) = $self->find_building($body_id, "Trade Ministry");
   return unless $trade;
@@ -1521,7 +1553,7 @@ sub supply_chains {
     return;
   }
   die $@ if $@;
-  $self->cache_write( type => 'misc', id => $id,
+  $self->cache_write( type => 'supply_chains', id => $body_id,
                      data => $result, invalid => time() + 3600 );
   return $result;
 }
@@ -1567,7 +1599,7 @@ sub trade_chain_forget {
 sub _supply_chains_invalidate {
   my $self = shift;
   my $body_id = shift;
-  $self->cache_invalidate( type => 'misc', id => "supply_chains_$body_id" );
+  $self->cache_invalidate( type => 'supply_chains', id => $body_id );
   return;
 }
 
@@ -1923,8 +1955,10 @@ sub present_captcha {
         glyphs                       => 'body/%d/glyphs',
         excavators                   => 'body/%d/excavators',
         waste_chain                  => 'body/%d/waste_chain',
+        supply_chains               => 'body/%d/supply_chains',
         building_view                => 'building/%d/view',
         building_stats               => 'building/%d/stats_%d',
+        producer_types               => 'producer_type_%s',
         spaceport_view_all_ships     => 'body/%d/view_all_ships',
         observatory_get_probed_stars => 'building/%d/get_probed_stars',
         shipyard_view_build_queue    => 'building/%d/view_build_queue',
@@ -1939,7 +1973,8 @@ sub present_captcha {
     sub _cache_path {
         my ($self, $type, $id, $level) = @_;
 
-        my ($host) = ( $self->{uri} =~ m|^\w+://(\w+)\.lacunaexpanse\.com$|i );
+        my ($host) = ( $self->{uri}
+            =~ m{^\w+://([\w-]+)\.(?:lacunaexpanse|tlecommunity)\.com$}i );
         my $name = $self->{empire_name};
         $name =~ s/\W/_/g;
         my $result = sprintf "$self->{cache_root}/%s_%s/$path_for{ $type }", grep { defined $_ } $name, $host, $id, $level;

@@ -51,6 +51,7 @@ sub new {
     calls     => [],
     responses => $args{responses} || {},
     buildings => $args{buildings} || {},
+    verdicts  => $args{verdicts}  || {},
   }, $class;
 }
 
@@ -68,6 +69,21 @@ sub find_building {
   my @found = map { { %{ $bh->{$_} }, id => $_ } }
               grep { ($bh->{$_}{name} || '') eq $name } keys %$bh;
   return wantarray ? @found : ($found[-1] || undef);
+}
+
+sub building_type_verdict {
+  my ($self, $url) = @_;
+  push @{ $self->{calls} }, ['building_type_verdict', $url];
+  return $self->{verdicts}{$url};
+}
+
+sub record_building_type_verdict {
+  my ($self, $url, $building) = @_;
+  push @{ $self->{calls} }, ['record_building_type_verdict', $url];
+  return $self->{verdicts}{$url} = {
+    food => (($building->{food_hour} || 0) > 0) ? 1 : 0,
+    ore  => (($building->{ore_hour}  || 0) > 0) ? 1 : 0,
+  };
 }
 
 sub AUTOLOAD {
@@ -114,10 +130,11 @@ sub world_client {
             food_hour => 300, ore_hour => 300,
             ore => { gold => 1000, bauxite => 2000 } },
     20 => { water_hour => 500, energy_hour => 400, waste_hour => -200,
-            food_hour => 0, ore_hour => 0,
+            food_hour => 0, ore_hour => 50,
             ore => { gold => 500, bauxite => 500 } },
   };
   my $excavators = $args{excavators} || {};
+  my $verdicts = $args{verdicts} || {};
   my $state = {
     chains  => $args{chains} || {
       10 => [
@@ -132,6 +149,7 @@ sub world_client {
   };
   my $client = FakeClient->new(
     buildings => $buildings,
+    verdicts  => $verdicts,
     responses => {
       empire_status => { name => 'TestEmpire', id => 46, planets => $planets },
       match_planet => sub {
@@ -222,19 +240,21 @@ subtest 'report shows per-body generation' => sub {
   ok($out->find(qr/^Secret:$/), 'Secret block header');
   is(scalar($out->find(qr/native/)), 16, 'five categories per body plus type lines');
 
-  # Overlook: water 1200 - 200 (chain, 100%); gold 150 (100 ore split + 50
-  # excavator) - 50 (chain, 50%); bauxite 200; food scaled to food_hour.
-  ok($out->find(qr/^  water:\s+native\s+1200\/h, after chains\s+1000\/h$/),
-     'water native and after-chain on one line');
+  # Overlook: water_hour 1200 is net (native 1400 - 200 chain); the ore
+  # native total is ore_hour 300 (net) + 50 gold outflow = 350, split by
+  # density, plus the excavator stream; food scales to food_hour (net, no
+  # food chains).
+  ok($out->find(qr/^  water:\s+native\s+1400\/h, after chains\s+1200\/h$/),
+     'water native = net *_hour plus the outgoing chain');
   ok($out->find(qr/^  energy:\s+native\s+800\/h, after chains\s+800\/h$/),
      'energy shown only as the category');
   ok($out->find(qr/^  waste:\s+native\s+60\/h, after chains\s+60\/h$/),
      'waste shown only as the category');
-  ok($out->find(qr/^  ore:\s+native\s+350\/h, after chains\s+300\/h$/),
-     'ore aggregate sums the type lines');
-  ok($out->find(qr/^    gold:\s+native\s+150\/h, after chains\s+100\/h$/),
-     'gold: density split of ore_hour plus excavator stream');
-  ok($out->find(qr/^    bauxite:\s+native\s+200\/h, after chains\s+200\/h$/),
+  ok($out->find(qr/^  ore:\s+native\s+400\/h, after chains\s+350\/h$/),
+     'ore native total = net ore_hour plus chain flow');
+  ok($out->find(qr/^    gold:\s+native\s+167\/h, after chains\s+117\/h$/),
+     'gold: density split of the native total plus excavator, minus the chain');
+  ok($out->find(qr/^    bauxite:\s+native\s+233\/h, after chains\s+233\/h$/),
      'bauxite density share, untouched by chains');
   ok($out->find(qr/^  food:\s+native\s+300\/h, after chains\s+300\/h$/),
      'food aggregate matches the scaled producers');
@@ -243,10 +263,11 @@ subtest 'report shows per-body generation' => sub {
   ok($out->find(qr/^    wheat:\s+native\s+100\/h, after chains\s+100\/h$/),
      'wheat from the Wheat Farm stats');
 
-  # Secret: water 500 + 200 incoming; no domestic ore (ore_hour 0) but a
-  # p33 excavator stream at a flat 468.6/h per type plus the gold chain.
-  ok($out->find(qr/^  water:\s+native\s+500\/h, after chains\s+700\/h$/),
-     'incoming water chain adds to the target');
+  # Secret: water_hour 500 is net (native 300 + 200 incoming); ore_hour 50
+  # is net (native 0 + 50 gold inflow) with a p33 excavator stream at a
+  # flat 468.6/h per type.
+  ok($out->find(qr/^  water:\s+native\s+300\/h, after chains\s+500\/h$/),
+     'incoming water chain is already inside the target net');
   ok($out->find(qr/^  waste:\s+native\s*-200\/h, after chains\s*-200\/h$/),
      'waste deficits print negative');
   ok($out->find(qr/^  ore:\s+native\s+937\/h, after chains\s+987\/h$/),
@@ -260,9 +281,9 @@ subtest 'report shows per-body generation' => sub {
 
   # Type names are padded to the block's widest label so the rate
   # columns line up vertically.
-  ok($out->find(qr/^    bauxite: native\s+200\/h, after chains\s+200\/h$/),
+  ok($out->find(qr/^    bauxite: native\s+233\/h, after chains\s+233\/h$/),
      'the longest type name sets the column');
-  ok($out->find(qr/^    gold:\s{4}native\s+150\/h, after chains\s+100\/h$/),
+  ok($out->find(qr/^    gold:\s{4}native\s+167\/h, after chains\s+117\/h$/),
      'shorter ore names are padded to the column');
   ok($out->find(qr/^    algae:\s{3}native\s+200\/h, after chains\s+200\/h$/),
      'food names share the ore type width');
@@ -271,18 +292,247 @@ subtest 'report shows per-body generation' => sub {
   is(scalar(grep { $_ == $cols[0] } @cols), scalar @cols,
      'every type line starts its rates at the same column');
 
-  # The non-producer Space Port was still scanned: producers are found
-  # data-driven via stats, not by name.
+  # Data-driven producer detection, gated per type: each distinct type
+  # is probed once (the /trade probe found no stats, so no verdict was
+  # recorded and 201 was scanned as well); the Space Port verdict now
+  # lets any later instance skip the probe entirely.
   is(scalar $client->calls_for('building_stats_for_level'), 6,
-     'every building was stat-scanned (data-driven producer detection)');
+     'one probe per building, verdicts recorded from the responses');
   my ($spaceport) = grep { $_->[2] == 105 } $client->calls_for('building_stats_for_level');
-  ok($spaceport, 'the non-producer Space Port was scanned too');
+  ok($spaceport, 'the non-producer Space Port was probed for its type');
   ok(! $out->find(qr/^    energy:/), 'no type lines under single-type categories');
 
   # No mutations in the default report-only run.
   is(scalar $client->calls_for('create_supply_chain'), 0, 'report-only: no creates');
   is(scalar $client->calls_for('update_supply_chain'), 0, 'report-only: no updates');
   is(scalar $client->calls_for('delete_supply_chain'), 0, 'report-only: no deletes');
+};
+
+subtest 'type verdicts gate the stat scan' => sub {
+  plan tests => 10;
+  # Body 10: two Algae Croppers (producer type - every instance is
+  # scanned for its own per-level rate), two Space Ports (non-producer
+  # type - a single probe classifies the type and the other instance
+  # is skipped), one Trade Ministry whose stats are unavailable (no
+  # verdict can be recorded).  Body 20 reuses the Space Port verdict
+  # for free but must still probe its own /trade.
+  my ($cm, $out, $client) = cargomaster_under(world => {
+    buildings => {
+      10 => {
+        101 => { name => 'Algae Cropper',  level => 2, url => '/algae' },
+        102 => { name => 'Algae Cropper',  level => 7, url => '/algae' },
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        105 => { name => 'Space Port',     level => 5, url => '/spaceport' },
+        106 => { name => 'Space Port',     level => 9, url => '/spaceport' },
+      },
+      20 => {
+        201 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        202 => { name => 'Space Port',     level => 3, url => '/spaceport' },
+      },
+    },
+    stats => {
+      101 => { building => { food_hour => 200 } },
+      102 => { building => { food_hour => 700 } },
+      105 => { building => { food_hour => 0, ore_hour => 0 } },
+      106 => { building => { food_hour => 0, ore_hour => 0 } },
+      202 => { building => { food_hour => 0, ore_hour => 0 } },
+    },
+    chains => { 10 => [], 20 => [] },
+  });
+  my @stats_calls = $client->calls_for('building_stats_for_level');
+  is(scalar @stats_calls, 5, 'algae x2, spaceport x1, trade x2');
+  is(scalar(grep { ($_->[1] || '') eq '/algae' } @stats_calls), 2,
+     'producer type: every instance scanned for its own rate');
+  is(scalar(grep { ($_->[1] || '') eq '/spaceport' } @stats_calls), 1,
+     'non-producer type: one probe classifies the whole type');
+  my ($probe) = grep { ($_->[1] || '') eq '/spaceport' } @stats_calls;
+  ok($probe && ($probe->[2] == 105 || $probe->[2] == 106),
+     'whichever instance sorts first records the verdict');
+  is(scalar(grep { ($_->[1] || '') eq '/trade' } @stats_calls), 2,
+     'unusable stats leave no verdict, so each /trade is probed');
+  is_deeply($client->{verdicts}{'/spaceport'}, { food => 0, ore => 0 },
+            'the probe recorded a non-producer verdict');
+  is_deeply($client->{verdicts}{'/algae'}, { food => 1, ore => 0 },
+            'the producer verdict is recorded too');
+
+  # A pre-seeded verdict skips the probe entirely.
+  my ($cm2, $out2, $client2) = cargomaster_under(world => {
+    verdicts => { '/spaceport' => { food => 0, ore => 0 } },
+    buildings => {
+      10 => {
+        101 => { name => 'Algae Cropper',  level => 2, url => '/algae' },
+        105 => { name => 'Space Port',     level => 5, url => '/spaceport' },
+      },
+      20 => {
+        201 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+    },
+    stats => { 101 => { building => { food_hour => 200 } } },
+    chains => { 10 => [], 20 => [] },
+  });
+  my @calls2 = $client2->calls_for('building_stats_for_level');
+  is(scalar(grep { ($_->[1] || '') eq '/spaceport' } @calls2), 0,
+     'cached non-producer verdict skips the probe');
+  ok((grep { $_->[2] == 101 } @calls2), 'unknown producer type still probed');
+
+  # The always-scan exception: Ore Ministry output is instance-dynamic
+  # (platform-driven), so a cached non-producer verdict never skips it.
+  my ($cm3, $out3, $client3) = cargomaster_under(world => {
+    verdicts => { '/oreministry' => { food => 0, ore => 0 } },
+    buildings => {
+      10 => {
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        107 => { name => 'Ore Ministry',   level => 3, url => '/oreministry' },
+        108 => { name => 'Ore Ministry',   level => 4, url => '/oreministry' },
+      },
+      20 => {
+        201 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+    },
+    stats => {
+      107 => { building => { ore_hour => 150 } },
+      108 => { building => { ore_hour => 200 } },
+    },
+    status => {
+      10 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 350, ore => { gold => 1000 } },
+      20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => { gold => 1000 } },
+    },
+    chains => { 10 => [], 20 => [] },
+  });
+  my @calls3 = $client3->calls_for('building_stats_for_level');
+  is(scalar(grep { ($_->[1] || '') eq '/oreministry' } @calls3), 2,
+     'always-scan types ignore a cached non-producer verdict');
+};
+
+subtest 'show-chains lists chains and fulfillment' => sub {
+  plan tests => 18;
+  # Overlook feeds Friendly (food types, then ore types) and Secret
+  # (water); Friendly's energy chain back to Overlook is overstaffed
+  # (3978% capacity); Third's water chain is understaffed (50%).
+  my ($cm, $out, $client) = cargomaster_under(
+    world => {
+      planets => { 10 => 'Overlook', 20 => 'Secret', 30 => 'Friendly',
+                   40 => 'Barren', 50 => 'Third' },
+      buildings => {
+        10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        30 => { 301 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        40 => { 401 => { name => 'Mine', level => 3, url => '/mine' } },
+        50 => { 501 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      },
+      status => {
+        10 => { water_hour => 1200, energy_hour => 800, waste_hour => 60,
+                food_hour => 300, ore_hour => 300,
+                ore => { gold => 1000, bauxite => 2000 } },
+        20 => { water_hour => 500, energy_hour => 400, waste_hour => -200,
+                food_hour => 0, ore_hour => 50, ore => { gold => 500, bauxite => 500 } },
+        30 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {} },
+        40 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {} },
+        50 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {} },
+      },
+      chains => {
+        10 => [
+          { id => 4242, body => { id => 30, name => 'Friendly' },
+            resource_type => 'algae', resource_hour => 300,
+            percent_transferred => 100, stalled => 0 },
+          { id => 4243, body => { id => 30, name => 'Friendly' },
+            resource_type => 'gold', resource_hour => 100,
+            percent_transferred => 100, stalled => 1 },
+          { id => 4244, body => { id => 30, name => 'Friendly' },
+            resource_type => 'wheat', resource_hour => 120,
+            percent_transferred => 100, stalled => 0 },
+          { id => 4245, body => { id => 30, name => 'Friendly' },
+            resource_type => 'bauxite', resource_hour => 50,
+            percent_transferred => 100, stalled => 0 },
+          { id => 4241, body => { id => 20, name => 'Secret' },
+            resource_type => 'water', resource_hour => 200,
+            percent_transferred => 100, stalled => 0 },
+        ],
+        30 => [
+          { id => 5150, body => { id => 10, name => 'Overlook' },
+            resource_type => 'energy', resource_hour => 80,
+            percent_transferred => 3978, stalled => 0 },
+        ],
+        50 => [
+          { id => 6160, body => { id => 10, name => 'Overlook' },
+            resource_type => 'water', resource_hour => 60,
+            percent_transferred => 50, stalled => 0 },
+        ],
+      },
+    },
+    args => { show_chains => 1 },
+  );
+
+  ok($out->find(qr/^Barren: no chains \(no Trade Ministry\)$/),
+     'body without a ministry reports it');
+  ok($out->find(qr/^Friendly: fulfillment 100% \(capacity 3978%\) \(1 of 15 slots\)$/),
+     'overstaffed body caps at 100% with the raw capacity noted');
+  ok($out->find(qr/^  energy -> Overlook at 80\/h$/),
+     'single-chain body block');
+  ok($out->find(qr/^Overlook: fulfillment 100% \(5 of 15 slots\)$/),
+     'header carries slot usage');
+  ok($out->find(qr/^  algae {3}-> Friendly at 300\/h$/), 'algae row');
+  ok($out->find(qr/^  wheat {3}-> Friendly at 120\/h$/), 'wheat row');
+  ok($out->find(qr/^  bauxite -> Friendly at {2}50\/h$/),
+     'bauxite row right-aligns the short rate');
+  ok($out->find(qr/^  gold {4}-> Friendly at 100\/h, stalled$/),
+     'stalled chain marked');
+  ok($out->find(qr/^  water {3}-> Secret {3}at 200\/h$/),
+     'shorter target name padded to the column');
+  ok($out->find(qr/^Secret: no chains$/), 'ministry with no chains');
+  ok($out->find(qr/^Third: fulfillment 50% \(1 of 15 slots\)$/),
+     'understaffed fulfillment shown as-is');
+  ok($out->find(qr/^  water -> Overlook at 60\/h$/), 'Third row');
+
+  my @o_rows = grep { /^  \S+\s+-> (?:Friendly|Secret)\s+at / } $out->lines;
+  is(scalar @o_rows, 5, 'five chain rows in the Overlook block');
+  my @res = map { /^  (\S+)/ ? $1 : () } @o_rows;
+  is_deeply(\@res, [qw(algae wheat bauxite gold water)],
+     'grouped by target, food types before ore, then the next target');
+  my @arrows = map { index($_, '->') } @o_rows;
+  is(scalar(grep { $_ == $arrows[0] } @arrows), 5, 'targets align in one column');
+  my @ats = map { index($_, ' at ') } @o_rows;
+  is(scalar(grep { $_ == $ats[0] } @ats), 5, 'rates align in one column');
+
+  my ($cm2, $out2) = cargomaster_under();
+  ok(!$out2->find(qr/fulfillment/), 'no fulfillment lines without the flag');
+  ok(!$out2->find(qr/^  \S+\s+-> /), 'no chain rows without the flag');
+};
+
+subtest 'percent above 100 caps at the chain rate' => sub {
+  plan tests => 2;
+  # Confidence's real data: a 250/h water chain whose duty ships are so
+  # overstaffed that percent_transferred reads 3978.  The chain moves
+  # 250/h, never 3978% of it, and *_hour is net of that flow.
+  my ($cm, $out, $client) = cargomaster_under(world => {
+    planets => { 10 => 'Overlook', 20 => 'Secret' },
+    buildings => {
+      10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+    },
+    stats => {},
+    status => {
+      10 => { water_hour => 1130, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+      20 => { water_hour => 700, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => {
+      10 => [
+        { id => 2392, body => { id => 20 }, resource_type => 'water',
+          resource_hour => 250, percent_transferred => 3978, stalled => 0 },
+      ],
+    },
+  });
+  ok($out->find(qr/^  water:\s+native\s+1380\/h, after chains\s+1130\/h$/),
+     'source: native = net *_hour plus the capped outflow');
+  ok($out->find(qr/^  water:\s+native\s+450\/h, after chains\s+700\/h$/),
+     'target: net *_hour already includes the capped inflow');
 };
 
 subtest 'desired set quantizes, guards, and skips' => sub {
@@ -339,8 +589,10 @@ subtest 'desired set quantizes, guards, and skips' => sub {
 
 subtest 'mutation pass conforms chains' => sub {
   plan tests => 9;
-  # Existing water chain 10->20 at 100 (desired 400: distance 300); no gold
-  # chain (desired 100: distance 100, a create).  --update 5 does both.
+  # Existing water chain 10->20 at 100; water_hour 400 is net, so the
+  # native is 500 and the guard (raw_net 400 + current 100) allows a
+  # desired rate of 500 (distance 400); no gold chain (desired 100:
+  # distance 100, a create).  --update 5 does both.
   my ($cm, $out, $client, $state) = cargomaster_under(
     world => {
       planets => { 10 => 'Overlook', 20 => 'Secret' },
@@ -370,18 +622,18 @@ subtest 'mutation pass conforms chains' => sub {
 
   is(scalar $client->calls_for('update_supply_chain'), 1, 'one update');
   my ($upd) = $client->calls_for('update_supply_chain');
-  is_deeply([@$upd[1..4]], [10, 4242, 'water', 400], 'existing chain conformed to desired');
+  is_deeply([@$upd[1..4]], [10, 4242, 'water', 500], 'existing chain conformed to desired');
   is(scalar $client->calls_for('create_supply_chain'), 1, 'one create');
   my ($cre) = $client->calls_for('create_supply_chain');
   is_deeply([@$cre[1..6]], [10, 20, 'gold', 100, 'balance', []],
             'new chain created with balance purpose');
   is(scalar $client->calls_for('delete_supply_chain'), 0, 'no deletes needed');
-  ok($out->find(qr/^updated chain 4242 to water at 400\/h on Overlook$/),
+  ok($out->find(qr/^updated chain 4242 to water at 500\/h on Overlook$/),
      'update reported');
   ok($out->find(qr/^created chain gold from Overlook to Secret at 100\/h$/),
      'create reported');
   is(scalar @{ $state->{chains}{10} }, 2, 'state holds both chains');
-  is(($state->{chains}{10}[0]{resource_hour}), 400, 'water rate conformed in state');
+  is(($state->{chains}{10}[0]{resource_hour}), 500, 'water rate conformed in state');
 };
 
 subtest '--update N caps the action list, furthest first' => sub {
@@ -416,7 +668,7 @@ subtest '--update N caps the action list, furthest first' => sub {
   is(scalar $client->calls_for('update_supply_chain'), 1,
      'the single allowed mutation happened');
   my ($upd) = $client->calls_for('update_supply_chain');
-  is_deeply([@$upd[1..4]], [10, 4242, 'water', 400],
+  is_deeply([@$upd[1..4]], [10, 4242, 'water', 500],
             'the furthest-from-desired chain wins the one slot');
   is(scalar $client->calls_for('create_supply_chain'), 0,
      'the nearer gold create is deferred');
