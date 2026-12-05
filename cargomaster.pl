@@ -195,20 +195,18 @@ sub scan_bodies {
   $self->compute_chain_flows;
   for my $body_id (@$body_ids) {
     my $data = $self->{body}{$body_id};
-    my ($native, $category) = $self->native_rates($data);
-    $data->{native}   = $native;
-    $data->{category} = $category;
-    $self->{type_category}{$_} = $category->{$_} for keys %$category;
+    $self->native_rates($data);
+    $self->{type_category}{$_} = $data->{category}{$_} for keys %{ $data->{category} };
   }
-  $self->apply_chains;
   return;
 }
 
 # The body summary's *_hour fields are net of chain flows (the server
-# shifts production on both ends at every tick).  Chain effects are
-# gathered first so natives can be derived by adding them back, and
-# percent_transferred is a duty-ship capacity ratio that may exceed
-# 100 - the effective shift never exceeds the chain's own rate.
+# folds chains into the per-type production table at both ends).
+# Stalled chains are excluded here the way the server's recalc
+# excludes them, and percent_transferred is a duty-ship capacity
+# ratio that may exceed 100 - the effective shift never exceeds the
+# chain's own rate.
 sub compute_chain_flows {
   my $self = shift;
   for my $data (values %{ $self->{body} }) {
@@ -217,6 +215,7 @@ sub compute_chain_flows {
   for my $source_id (keys %{ $self->{views} }) {
     my $source = $self->{body}{$source_id} or next;
     for my $chain (@{ $self->{views}{$source_id}{supply_chains} || [] }) {
+      next if $chain->{stalled};
       my $type = $chain->{resource_type};
       next unless defined $type && length $type;
       my $rate = $chain->{resource_hour} || 0;
@@ -239,22 +238,36 @@ sub compute_chain_flows {
   return;
 }
 
+# The three-stage model of specs/cargomaster_math_fix.md, mirroring
+# the server tick: native is local production (step 1), chains adds
+# the chain credits and debits (step 3), and net subtracts local
+# consumption drawn proportionally to each type's positive post-chain
+# entry (step 4).  The all-in summary reconciles: sum(net) over a
+# food/ore category equals the summary's *_hour.
 sub native_rates {
   my ($self, $data) = @_;
   my $status = $data->{status};
   my $flow = $data->{flow};
-  my (%native, %category);
+  my (%native, %chains, %net, %category);
+
+  # The single-type categories net their consumption per building,
+  # so the summary is both the after-chain and after-consumption
+  # figure; adding the net chain flow back isolates local production.
   for my $cat (qw(water energy waste)) {
-    my $net = ($status && $status->{"${cat}_hour"}) || 0;
-    $native{$cat} = $net + ($flow->{out}{$cat} || 0) - ($flow->{in}{$cat} || 0);
+    my $summary = ($status && $status->{"${cat}_hour"}) || 0;
+    $native{$cat} = $summary + ($flow->{out}{$cat} || 0) - ($flow->{in}{$cat} || 0);
+    $chains{$cat} = $summary;
+    $net{$cat} = $summary;
     $category{$cat} = $cat;
   }
 
+  # Step 1: local per-type production from the producer buildings.
   my $rows = ($data->{buildings} && $data->{buildings}{buildings}) || {};
   my @tyleon = grep { (($rows->{$_}{name} || '') =~ /Tyleon/) } keys %$rows;
   my $tyleon_min = @tyleon ? min(map { $rows->{$_}{level} || 0 } @tyleon) : undef;
 
-  my (%food_share, $food_gross);
+  my %food_share;
+  my $food_gross = 0;
   my $ore_gross = 0;
   for my $id (keys %$rows) {
     my $row = $rows->{$id};
@@ -283,40 +296,93 @@ sub native_rates {
     $ore_gross += $ore_rate if $ore_rate > 0;
   }
 
-  my $food_flow = 0;
-  for my $type (keys %{ $flow->{out} }, keys %{ $flow->{in} }) {
-    next unless $FOOD_TYPES{$type};
-    $food_flow += ($flow->{out}{$type} || 0) - ($flow->{in}{$type} || 0);
-  }
-  my $food_hour = $status ? $status->{food_hour} : undef;
-  if (%food_share) {
-    my $total = defined $food_hour ? $food_hour + $food_flow : $food_gross;
-    my $factor = $food_gross ? $total / $food_gross : 0;
-    $native{$_} = $food_share{$_} * $factor for keys %food_share;
-  }
+  # Excavator streams are local per-type ore production.
+  my $excav = $self->excavator_rates($data->{body_id});
+  my $excav_total = sum(values %$excav) || 0;
 
-  my $ore_flow = 0;
-  for my $type (keys %{ $flow->{out} }, keys %{ $flow->{in} }) {
-    next if $type =~ /^(?:water|energy|waste)\z/;
-    next if $FOOD_TYPES{$type};
-    $ore_flow += ($flow->{out}{$type} || 0) - ($flow->{in}{$type} || 0);
-  }
-  my $ore_hour = $status ? $status->{ore_hour} : undef;
-  my $magnitude = defined $ore_hour ? $ore_hour + $ore_flow : $ore_gross;
+  # Ore per type: the gross split by body densities - the server's
+  # own per-type distribution - plus the excavator streams.
   my $densities = ($status && $status->{ore}) || {};
   my $density_total = sum(values %$densities);
-  if ($magnitude && $density_total) {
+  my %g_ore;
+  if ($density_total) {
     for my $type (keys %$densities) {
-      $native{$type} += $magnitude * ($densities->{$type} || 0) / $density_total;
+      $g_ore{$type} = $ore_gross * ($densities->{$type} || 0) / $density_total;
       $category{$type} = 'ore';
     }
   }
-  my $excav = $self->excavator_rates($data->{body_id});
   for my $type (keys %$excav) {
-    $native{$type} += $excav->{$type};
+    $g_ore{$type} += $excav->{$type};
     $category{$type} = 'ore';
   }
-  return (\%native, \%category);
+  for my $type (keys %food_share) {
+    $native{$type} = $food_share{$type};
+    $category{$type} = 'food';
+  }
+  for my $type (keys %g_ore) {
+    $native{$type} += $g_ore{$type};
+  }
+
+  # Step 3: chain credits and debits per type, including types that
+  # exist only as chain endpoints.
+  my %types;
+  $types{$_} = 1 for keys %native;
+  $types{$_} = 1 for keys %{ $flow->{out} }, keys %{ $flow->{in} };
+  for my $type (keys %types) {
+    next if $type =~ /^(?:water|energy|waste)\z/;
+    $chains{$type} = ($native{$type} || 0)
+                   - ($flow->{out}{$type} || 0) + ($flow->{in}{$type} || 0);
+    if (!defined $category{$type} && defined $self->{type_category}{$type}) {
+      $category{$type} = $self->{type_category}{$type};
+    }
+  }
+
+  # Step 4: local consumption derived from the all-in summary
+  # (C = G - F - S, whatever production the per-type model cannot
+  # see is absorbed here), drawn proportionally to each type's
+  # positive post-chain entry.
+  my $food_flow = 0;
+  my $ore_flow = 0;
+  for my $type (keys %{ $flow->{out} }, keys %{ $flow->{in} }) {
+    next if $type =~ /^(?:water|energy|waste)\z/;
+    my $delta = ($flow->{out}{$type} || 0) - ($flow->{in}{$type} || 0);
+    if ($FOOD_TYPES{$type}) { $food_flow += $delta }
+    else                    { $ore_flow  += $delta }
+  }
+  my %consumption;
+  my $food_summary = $status ? $status->{food_hour} : undef;
+  my $ore_summary  = $status ? $status->{ore_hour}  : undef;
+  $consumption{food} = $food_gross - $food_flow - $food_summary if defined $food_summary;
+  $consumption{ore}  = ($ore_gross + $excav_total) - $ore_flow - $ore_summary
+    if defined $ore_summary;
+
+  my (%pool, %raw_net, %raw_pool);
+  for my $type (keys %types) {
+    $raw_net{$type} = ($native{$type} || 0)
+                    - ($flow->{raw_out}{$type} || 0) + ($flow->{raw_in}{$type} || 0);
+    next unless ($category{$type} || '') =~ /^(?:food|ore)\z/;
+    $pool{$category{$type}} += $chains{$type} if ($chains{$type} || 0) > 0;
+  }
+  for my $type (keys %types) {
+    next unless ($category{$type} || '') =~ /^(?:food|ore)\z/;
+    my $cat = $category{$type};
+    my $entry = ($chains{$type} || 0) > 0 ? $chains{$type} : 0;
+    my $share = ($pool{$cat} || 0) ? ($entry / $pool{$cat}) : 0;
+    $net{$type} = ($chains{$type} || 0) - ($consumption{$cat} || 0) * $share;
+  }
+  for my $type (keys %raw_net) {
+    next unless ($category{$type} || '') =~ /^(?:food|ore)\z/;
+    $raw_pool{$category{$type}} += $raw_net{$type} if $raw_net{$type} > 0;
+  }
+
+  $data->{native}      = \%native;
+  $data->{chains}      = \%chains;
+  $data->{net}         = \%net;
+  $data->{category}    = \%category;
+  $data->{raw_net}     = \%raw_net;
+  $data->{raw_pool}    = \%raw_pool;
+  $data->{consumption} = \%consumption;
+  return;
 }
 
 sub excavator_rates {
@@ -339,31 +405,6 @@ sub excavator_rates {
   return \%rates;
 }
 
-sub apply_chains {
-  my $self = shift;
-  for my $data (values %{ $self->{body} }) {
-    my $native = $data->{native};
-    my $flow = $data->{flow};
-    my (%net, %raw_net, %types);
-    $types{$_} = 1 for keys %$native;
-    $types{$_} = 1 for keys %{ $flow->{out} }, keys %{ $flow->{in} };
-    for my $type (keys %types) {
-      $net{$type}
-        = ($native->{$type} || 0)
-          - ($flow->{out}{$type} || 0) + ($flow->{in}{$type} || 0);
-      $raw_net{$type}
-        = ($native->{$type} || 0)
-          - ($flow->{raw_out}{$type} || 0) + ($flow->{raw_in}{$type} || 0);
-      if (!defined($data->{category}{$type}) && defined $self->{type_category}{$type}) {
-        $data->{category}{$type} = $self->{type_category}{$type};
-      }
-    }
-    $data->{net}     = \%net;
-    $data->{raw_net} = \%raw_net;
-  }
-  return;
-}
-
 sub report {
   my $self = shift;
   my @ids = sort {
@@ -375,25 +416,26 @@ sub report {
     my $type_width = $self->type_label_width($data);
     for my $cat (qw(water energy waste ore food)) {
       if ($cat =~ /^(?:water|energy|waste)\z/) {
-        my $native = $data->{native}{$cat} || 0;
-        my $net = $data->{net}{$cat} || 0;
-        $self->{out}->emit($self->format_line("  $cat", $native, $net));
+        $self->{out}->emit($self->format_line("  $cat",
+          $data->{native}{$cat} || 0, $data->{chains}{$cat} || 0, $data->{net}{$cat} || 0));
         next;
       }
       my @types = sort grep {
         ($data->{category}{$_} || '') eq $cat
       } keys %{ $data->{net} };
-      my ($native_sum, $net_sum) = (0, 0);
+      my ($native_sum, $chains_sum, $net_sum) = (0, 0, 0);
       my @lines;
       for my $type (@types) {
         my $native = $data->{native}{$type} || 0;
-        my $net = $data->{net}{$type} || 0;
+        my $chains = $data->{chains}{$type} || 0;
+        my $net    = $data->{net}{$type} || 0;
         $native_sum += $native;
-        $net_sum += $net;
-        next unless $native || $net;
-        push @lines, $self->format_type_line($type, $native, $net, $type_width);
+        $chains_sum += $chains;
+        $net_sum    += $net;
+        next unless $native || $chains || $net;
+        push @lines, $self->format_type_line($type, $native, $chains, $net, $type_width);
       }
-      $self->{out}->emit($self->format_line("  $cat", $native_sum, $net_sum));
+      $self->{out}->emit($self->format_line("  $cat", $native_sum, $chains_sum, $net_sum));
       $self->{out}->emit($_) for @lines;
     }
   }
@@ -401,14 +443,15 @@ sub report {
 }
 
 sub format_line {
-  my ($self, $label, $native, $net) = @_;
-  return sprintf("%-9s native %7.0f/h, after chains %7.0f/h", "$label:", $native, $net);
+  my ($self, $label, $native, $chains, $net) = @_;
+  return sprintf("%-9s native %7.0f/h, chains %7.0f/h, net %7.0f/h",
+                 "$label:", $native, $chains, $net);
 }
 
 sub format_type_line {
-  my ($self, $type, $native, $net, $width) = @_;
-  return sprintf("    %-*s native %7.0f/h, after chains %7.0f/h",
-                 $width, "$type:", $native, $net);
+  my ($self, $type, $native, $chains, $net, $width) = @_;
+  return sprintf("    %-*s native %7.0f/h, chains %7.0f/h, net %7.0f/h",
+                  $width, "$type:", $native, $chains, $net);
 }
 
 sub type_label_width {
@@ -416,7 +459,8 @@ sub type_label_width {
   my $width = 0;
   for my $type (keys %{ $data->{net} }) {
     next unless ($data->{category}{$type} || '') =~ /^(?:ore|food)\z/;
-    next unless ($data->{native}{$type} || 0) || ($data->{net}{$type} || 0);
+    next unless (($data->{native}{$type} || 0) || ($data->{chains}{$type} || 0)
+                 || ($data->{net}{$type} || 0));
     my $len = length("$type:");
     $width = $len if $len > $width;
   }
@@ -529,8 +573,27 @@ sub build_desired {
       my ($chain) = $self->find_chain_in_view($view, $target, $type);
       $current = ($chain && $chain->{resource_hour}) || 0;
     }
-    my $guard_net = ($self->{body}{$source}{raw_net}{$type} || 0) + $current;
-    my $cap = 100 * int($guard_net / 100);
+    # Never-negative guard on raw (pre-cap) flows: the rate may
+    # consume the source's post-chain balance (cond 1) and, for
+    # food/ore, must leave the category's positive pool covering
+    # local consumption (cond 2 - with consumption drawn
+    # proportionally, one type goes negative only when the pool
+    # cannot cover the total, so this one comparison suffices).
+    my $raw_e = ($self->{body}{$source}{raw_net}{$type} || 0) + $current;
+    my $allow = $raw_e;
+    if ($cat eq 'food' || $cat eq 'ore') {
+      my $cons  = $self->{body}{$source}{consumption}{$cat} || 0;
+      my $pool  = $self->{body}{$source}{raw_pool}{$cat} || 0;
+      my $entry = $self->{body}{$source}{raw_net}{$type} || 0;
+      my $bracket = $cons - $pool + ($entry > 0 ? $entry : 0);
+      if ($bracket > 0) {
+        $allow -= $bracket;
+        $self->{out}->emit_debug(sprintf(
+          "guard %s on %s: chains %d, cons %d, pool %d, allow %d",
+          $type, $self->{body}{$source}{name}, $raw_e, $cons, $pool, $allow));
+      }
+    }
+    my $cap = 100 * int($allow / 100);
     $rate = min($rate, $cap);
     next unless $rate >= 100;
     $desired{"$source|$target|$type"} = {

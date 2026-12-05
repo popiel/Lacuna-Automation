@@ -101,11 +101,13 @@ exchange --body Colony --body Supplier [--ship NamePattern] [--equalize]
 
 cargomaster [--body Name] [--exclude-body Name] [--update N] [--show-chains]
   Balance resource production across your colonies with supply chains.
-  For every colony it reports how much of each resource type is produced
-  natively (before chains) and what is left after chain flows.  Food and
-  ore rates are summed per producer building from the server's building
-  stats and cached, so non-producer buildings are probed only once per
-  type and repeat runs are cheap.  Without --update nothing is mutated.
+  For every colony and resource type it reports three figures,
+  mirroring the server's hourly tick: native production, the balance
+  after chain flows, and the net after local consumption.  Food and
+  ore rates are summed per producer building from the server's
+  building stats and cached, so non-producer buildings are probed
+  only once per type and repeat runs are cheap.  Without --update
+  nothing is mutated.
     --body / -b          restrict to named colonies (default all colonies)
     --exclude-body / -x  a body invisible to balancing - never a chain
                          source or target, but still reported (repeatable)

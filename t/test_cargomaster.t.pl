@@ -129,9 +129,10 @@ sub world_client {
     10 => { water_hour => 1200, energy_hour => 800, waste_hour => 60,
             food_hour => 300, ore_hour => 300,
             ore => { gold => 1000, bauxite => 2000 } },
+    # ore_hour 987.2 = p33 stream 937.2 + the 50/h gold inflow, so the
+    # derived consumption is zero and net reconciles with the summary.
     20 => { water_hour => 500, energy_hour => 400, waste_hour => -200,
-            food_hour => 0, ore_hour => 50,
-            ore => { gold => 500, bauxite => 500 } },
+            food_hour => 0, ore_hour => 987.2, ore => { gold => 500, bauxite => 500 } },
   };
   my $excavators = $args{excavators} || {};
   my $verdicts = $args{verdicts} || {};
@@ -226,7 +227,7 @@ sub cargomaster_under {
 # --- tests ------------------------------------------------------------------
 
 subtest 'report shows per-body generation' => sub {
-  plan tests => 28;
+  plan tests => 25;
   my ($cm, $out, $client) = cargomaster_under(world => {
     excavators => {
       10 => { excavators => [ { body => { ore => { gold => 50 },
@@ -240,62 +241,59 @@ subtest 'report shows per-body generation' => sub {
   ok($out->find(qr/^Secret:$/), 'Secret block header');
   is(scalar($out->find(qr/native/)), 16, 'five categories per body plus type lines');
 
-  # Overlook: water_hour 1200 is net (native 1400 - 200 chain); the ore
-  # native total is ore_hour 300 (net) + 50 gold outflow = 350, split by
-  # density, plus the excavator stream; food scales to food_hour (net, no
-  # food chains).
-  ok($out->find(qr/^  water:\s+native\s+1400\/h, after chains\s+1200\/h$/),
-     'water native = net *_hour plus the outgoing chain');
-  ok($out->find(qr/^  energy:\s+native\s+800\/h, after chains\s+800\/h$/),
+  # Overlook, three stages of the tick: water_hour 1200 is the net
+  # (native 1400 minus the 200/h outgoing chain); ore native is gross
+  # production (mine 300 split by density plus the 50/h excavator =
+  # 350), chains drops the effective 50/h gold outflow, and consumption
+  # is zero (ore_hour 300 = 350 gross - 50 out), so net reconciles;
+  # food native is the unscaled producer sum and food_hour 300 equals
+  # it, so all three food columns agree.
+  ok($out->find(qr/^  water:\s+native\s+1400\/h, chains\s+1200\/h, net\s+1200\/h$/),
+     'water native = summary plus the outgoing chain');
+  ok($out->find(qr/^  energy:\s+native\s+800\/h, chains\s+800\/h, net\s+800\/h$/),
      'energy shown only as the category');
-  ok($out->find(qr/^  waste:\s+native\s+60\/h, after chains\s+60\/h$/),
+  ok($out->find(qr/^  waste:\s+native\s+60\/h, chains\s+60\/h, net\s+60\/h$/),
      'waste shown only as the category');
-  ok($out->find(qr/^  ore:\s+native\s+400\/h, after chains\s+350\/h$/),
-     'ore native total = net ore_hour plus chain flow');
-  ok($out->find(qr/^    gold:\s+native\s+167\/h, after chains\s+117\/h$/),
-     'gold: density split of the native total plus excavator, minus the chain');
-  ok($out->find(qr/^    bauxite:\s+native\s+233\/h, after chains\s+233\/h$/),
+  ok($out->find(qr/^  ore:\s+native\s+350\/h, chains\s+300\/h, net\s+300\/h$/),
+     'ore native = producer gross plus excavator, net = ore_hour');
+  ok($out->find(qr/^    gold:\s{4}native\s+150\/h, chains\s+100\/h, net\s+100\/h$/),
+     'gold: density share of gross plus excavator, minus the chain');
+  ok($out->find(qr/^    bauxite:\s+native\s+200\/h, chains\s+200\/h, net\s+200\/h$/),
      'bauxite density share, untouched by chains');
-  ok($out->find(qr/^  food:\s+native\s+300\/h, after chains\s+300\/h$/),
-     'food aggregate matches the scaled producers');
-  ok($out->find(qr/^    algae:\s+native\s+200\/h, after chains\s+200\/h$/),
+  ok($out->find(qr/^  food:\s+native\s+300\/h, chains\s+300\/h, net\s+300\/h$/),
+     'food aggregate matches the producers, net = food_hour');
+  ok($out->find(qr/^    algae:\s{3}native\s+200\/h, chains\s+200\/h, net\s+200\/h$/),
      'algae from the Algae Cropper stats');
-  ok($out->find(qr/^    wheat:\s+native\s+100\/h, after chains\s+100\/h$/),
+  ok($out->find(qr/^    wheat:\s{3}native\s+100\/h, chains\s+100\/h, net\s+100\/h$/),
      'wheat from the Wheat Farm stats');
 
-  # Secret: water_hour 500 is net (native 300 + 200 incoming); ore_hour 50
-  # is net (native 0 + 50 gold inflow) with a p33 excavator stream at a
-  # flat 468.6/h per type.
-  ok($out->find(qr/^  water:\s+native\s+300\/h, after chains\s+500\/h$/),
+  # Secret: water_hour 500 is the net (native 300 plus the 200/h
+  # inflow); the p33 stream is native production, the 50/h gold
+  # inflow shows in chains, consumption is zero (987.2 summary =
+  # 937.2 gross + 50 inflow), so net reconciles.
+  ok($out->find(qr/^  water:\s+native\s+300\/h, chains\s+500\/h, net\s+500\/h$/),
      'incoming water chain is already inside the target net');
-  ok($out->find(qr/^  waste:\s+native\s*-200\/h, after chains\s*-200\/h$/),
+  ok($out->find(qr/^  waste:\s+native\s+-200\/h, chains\s+-200\/h, net\s+-200\/h$/),
      'waste deficits print negative');
-  ok($out->find(qr/^  ore:\s+native\s+937\/h, after chains\s+987\/h$/),
-     'ore aggregate includes the p33 stream');
-  ok($out->find(qr/^    gold:\s+native\s+469\/h, after chains\s+519\/h$/),
+  ok($out->find(qr/^  ore:\s+native\s+937\/h, chains\s+987\/h, net\s+987\/h$/),
+     'ore aggregate includes the p33 stream; net = ore_hour');
+  ok($out->find(qr/^    gold:\s{4}native\s+469\/h, chains\s+519\/h, net\s+519\/h$/),
      'p33 excavator rates flatten to 468.6/h per type');
-  ok($out->find(qr/^    bauxite:\s+native\s+469\/h, after chains\s+469\/h$/),
+  ok($out->find(qr/^    bauxite:\s+native\s+469\/h, chains\s+469\/h, net\s+469\/h$/),
      'p33 bauxite has no chain inflow');
-  ok($out->find(qr/^  food:\s+native\s+0\/h, after chains\s+0\/h$/),
+  ok($out->find(qr/^  food:\s+native\s+0\/h, chains\s+0\/h, net\s+0\/h$/),
      'empty food category still prints as zeros');
 
-  # Type names are padded to the block's widest label so the rate
-  # columns line up vertically.
-  ok($out->find(qr/^    bauxite: native\s+233\/h, after chains\s+233\/h$/),
-     'the longest type name sets the column');
-  ok($out->find(qr/^    gold:\s{4}native\s+167\/h, after chains\s+117\/h$/),
-     'shorter ore names are padded to the column');
-  ok($out->find(qr/^    algae:\s{3}native\s+200\/h, after chains\s+200\/h$/),
-     'food names share the ore type width');
+  # Type names are padded after the colon to the block's widest label
+  # so the rate columns line up vertically.
   my @type_lines = grep { /^    \S/ } $out->lines;
   my @cols = map { index($_, 'native') } @type_lines;
   is(scalar(grep { $_ == $cols[0] } @cols), scalar @cols,
      'every type line starts its rates at the same column');
 
-  # Data-driven producer detection, gated per type: each distinct type
-  # is probed once (the /trade probe found no stats, so no verdict was
-  # recorded and 201 was scanned as well); the Space Port verdict now
-  # lets any later instance skip the probe entirely.
+  # The non-producer Space Port was probed once for its type verdict;
+  # the /trade probes found no stats, so no verdict could be recorded
+  # and each Trade Ministry was scanned as well.
   is(scalar $client->calls_for('building_stats_for_level'), 6,
      'one probe per building, verdicts recorded from the responses');
   my ($spaceport) = grep { $_->[2] == 105 } $client->calls_for('building_stats_for_level');
@@ -306,6 +304,86 @@ subtest 'report shows per-body generation' => sub {
   is(scalar $client->calls_for('create_supply_chain'), 0, 'report-only: no creates');
   is(scalar $client->calls_for('update_supply_chain'), 0, 'report-only: no updates');
   is(scalar $client->calls_for('delete_supply_chain'), 0, 'report-only: no deletes');
+};
+
+subtest 'net column shows consumption and deficits' => sub {
+  plan tests => 5;
+  # Overlook grows 400/h algae and 100/h wheat and eats 250/h
+  # (food_hour 250); Secret grows 100/h wheat and runs a 50/h food
+  # deficit (food_hour -50).
+  my ($cm, $out, $client) = cargomaster_under(world => {
+    buildings => {
+      10 => {
+        101 => { name => 'Algae Cropper',  level => 2, url => '/algae' },
+        102 => { name => 'Wheat Farm',     level => 1, url => '/wheat' },
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+      20 => {
+        202 => { name => 'Wheat Farm',     level => 1, url => '/wheat' },
+        201 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+    },
+    stats => {
+      101 => { building => { food_hour => 400 } },
+      102 => { building => { food_hour => 100 } },
+      202 => { building => { food_hour => 100 } },
+    },
+    status => {
+      10 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 250, ore_hour => 0, ore => {} },
+      20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => -50, ore_hour => 0, ore => {} },
+    },
+    chains => { 10 => [], 20 => [] },
+  });
+
+  ok($out->find(qr/^    algae:\s+native\s+400\/h, chains\s+400\/h, net\s+200\/h$/),
+     'native is the unscaled producer sum');
+  ok($out->find(qr/^    wheat:\s+native\s+100\/h, chains\s+100\/h, net\s+50\/h$/),
+     'consumption allocates proportional to production');
+  ok($out->find(qr/^  food:\s+native\s+500\/h, chains\s+500\/h, net\s+250\/h$/),
+     'the net total reconciles with the status food_hour');
+  ok($out->find(qr/^    wheat:\s+native\s+100\/h, chains\s+100\/h, net\s+-50\/h$/),
+     'a deficit body prints a negative net');
+  ok($out->find(qr/^  food:\s+native\s+100\/h, chains\s+100\/h, net\s+-50\/h$/),
+     'the deficit category reconciles with the status food_hour');
+};
+
+subtest 'stalled chains do not count as flow' => sub {
+  plan tests => 2;
+  # Overlook's gold chain to Secret is stalled - the server drops
+  # stalled chains from the production table, so the report treats
+  # the 100/h as not moving and Secret receives nothing.
+  my ($cm, $out, $client) = cargomaster_under(world => {
+    buildings => {
+      10 => {
+        103 => { name => 'Mine', level => 3, url => '/mine' },
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+      20 => {
+        201 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+    },
+    stats => { 103 => { building => { ore_hour => 300 } } },
+    status => {
+      10 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 300, ore => { gold => 1000 } },
+      20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => { gold => 1000 } },
+    },
+    chains => {
+      10 => [
+        { id => 4242, body => { id => 20, name => 'Secret' },
+          resource_type => 'gold', resource_hour => 100,
+          percent_transferred => 100, stalled => 1 },
+      ],
+    },
+  });
+
+  ok($out->find(qr/^    gold:\s+native\s+300\/h, chains\s+300\/h, net\s+300\/h$/),
+     'a stalled outflow is not deducted from the source');
+  my @gold_lines = grep { /^    gold:/ } $out->lines;
+  is(scalar @gold_lines, 1, 'the stalled target shows no gold line');
 };
 
 subtest 'type verdicts gate the stat scan' => sub {
@@ -529,9 +607,9 @@ subtest 'percent above 100 caps at the chain rate' => sub {
       ],
     },
   });
-  ok($out->find(qr/^  water:\s+native\s+1380\/h, after chains\s+1130\/h$/),
+  ok($out->find(qr/^  water:\s+native\s+1380\/h, chains\s+1130\/h, net\s+1130\/h$/),
      'source: native = net *_hour plus the capped outflow');
-  ok($out->find(qr/^  water:\s+native\s+450\/h, after chains\s+700\/h$/),
+  ok($out->find(qr/^  water:\s+native\s+450\/h, chains\s+700\/h, net\s+700\/h$/),
      'target: net *_hour already includes the capped inflow');
 };
 
@@ -543,6 +621,7 @@ subtest 'desired set quantizes, guards, and skips' => sub {
       buildings => {
         10 => {
           101 => { name => 'Algae Cropper',  level => 1, url => '/algae' },
+          103 => { name => 'Mine',          level => 3, url => '/mine' },
           104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
         },
         20 => {
@@ -554,6 +633,7 @@ subtest 'desired set quantizes, guards, and skips' => sub {
       },
       stats => {
         101 => { building => { food_hour => 1000 } },
+        103 => { building => { ore_hour => 300 } },
         301 => { building => { food_hour => 500 } },
       },
       status => {
@@ -585,6 +665,87 @@ subtest 'desired set quantizes, guards, and skips' => sub {
      'exclusion is reported');
   is(scalar $client->calls_for('create_supply_chain'), 0,
      'update 0 leaves chains untouched');
+};
+
+subtest 'guard reserves consumption before chains' => sub {
+  plan tests => 3;
+  # Overlook mines 1000/h gold and imports 500/h from Third, but
+  # digests eat 200/h (ore_hour 1300), leaving 1300/h net of
+  # consumption.  Secret is 1500/h in deficit.  The raw spread
+  # (1300 - -1500)/200 would allow 1400/h; the coverage condition
+  # caps the chain at what production has left after consumption.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(world => {
+    planets => { 10 => 'Overlook', 20 => 'Secret', 30 => 'Third' },
+    buildings => {
+      10 => {
+        103 => { name => 'Mine', level => 3, url => '/mine' },
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+      20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      30 => { 301 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+    },
+    stats => { 103 => { building => { ore_hour => 1000 } } },
+    status => {
+      10 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 1300, ore => { gold => 1000 } },
+      20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => -1500, ore => { gold => 500 } },
+      30 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => {
+      10 => [], 20 => [],
+      30 => [
+        { id => 9001, body => { id => 10, name => 'Overlook' },
+          resource_type => 'gold', resource_hour => 500,
+          percent_transferred => 100, stalled => 0 },
+        { id => 9002, body => { id => 20, name => 'Secret' },
+          resource_type => 'gold', resource_hour => 100,
+          percent_transferred => 100, stalled => 0 },
+      ],
+    },
+  });
+
+  is($desired->{'10|20|gold'}{rate}, 1300,
+     'coverage caps the rate at production minus consumption');
+  is(scalar keys %$desired, 1, 'no other chains desired');
+
+  # With consumption eating 1450/h of the 1500/h pool (ore_hour 50),
+  # the coverage allowance floors below the 100/h quanta: no chain.
+  my ($cm2, $out2, $client2, $state2, $desired2) = cargomaster_under(world => {
+    planets => { 10 => 'Overlook', 20 => 'Secret', 30 => 'Third' },
+    buildings => {
+      10 => {
+        103 => { name => 'Mine', level => 3, url => '/mine' },
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+      20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      30 => { 301 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+    },
+    stats => { 103 => { building => { ore_hour => 1000 } } },
+    status => {
+      10 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 50, ore => { gold => 1000 } },
+      20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => -1000, ore => { gold => 500 } },
+      30 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => {
+      10 => [], 20 => [],
+      30 => [
+        { id => 9001, body => { id => 10, name => 'Overlook' },
+          resource_type => 'gold', resource_hour => 500,
+          percent_transferred => 100, stalled => 0 },
+        { id => 9002, body => { id => 20, name => 'Secret' },
+          resource_type => 'gold', resource_hour => 100,
+          percent_transferred => 100, stalled => 0 },
+      ],
+    },
+  });
+
+  ok(!exists $desired2->{'10|20|gold'},
+     'a source that cannot cover its own consumption ships nothing');
 };
 
 subtest 'mutation pass conforms chains' => sub {

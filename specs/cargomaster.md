@@ -44,39 +44,49 @@ exists in `Client.pm` and is kept there.
   Instance-dynamic types - the Ore Ministry, whose output depends on
   its mining platforms - are always scanned (`%ALWAYS_SCAN_URLS`):
   a verdict learned from one instance never skips another.
+  - **Three-stage model** (per body, per type - the server tick
+    order per `specs/cargomaster_math_fix.md`): **native** is local
+    production `G_t` (step 1); **chains** is `E_t = G_t` minus
+    outgoing plus incoming chain effects on effective rates
+    (step 3); **net** is `E_t - C_t`, local consumption drawn
+    proportionally to each type's positive post-chain entry
+    (step 4). Water/energy/waste have no separate consumption
+    draw (their consumption nets per building), so their
+    chains/net columns are the summary `*_hour` and native adds
+    the chain flow back.
   - Food types per producer come from a **lookup table** (building
     name -> food types, as in `show_foods.pl`); a producer's
     `food_hour` splits evenly across its types (the LCOT plans make
     six foods each). A food type's gross rate is the sum of the
     per-building contributions to it. A food producer missing from
-    the table contributes nothing to the shares - the category-total
-    scaling (below) spreads its output across the listed types
-    proportionally.
+    the table contributes nothing to the shares - its output is
+    absorbed into the derived consumption, keeping the category
+    totals exact.
   - Ore producers contribute their per-building `ore_hour` to the
     body's gross total; the split across ore types is **proportional
     to the body's ore densities**
     (`per-type = ore_hour x density[type] / sum(densities)`, the
     server's own Planet.pm formula). Active excavator streams
     (`view_excavators`) add on top, per their own bodies' ore maps.
-  - **`*_hour` are net figures**: the body summary's `water_hour`,
-    `energy_hour`, `waste_hour`, `food_hour`, and `ore_hour` already
-    include supply-chain flows (the server shifts production on both
-    ends at every planet tick), so they are the **after-chain**
-    values. **Native** (before chains) is derived by adding outgoing
-    and subtracting incoming chain effects back. The category totals
-    stay authoritative for the magnitude (affinity, efficiency): the
-    building sums fix the per-type shares, and the profile is scaled
-    to the flow-corrected native total when they disagree - exactly
-    the ratio `show_foods.pl` prints.
+  - **`*_hour` are net figures**: the body summary's `*_hour` is
+    production plus chain effects minus consumption (the server
+    folds chains into the per-type production table at both ends).
+    Local consumption is **derived**, not measured:
+    `C = G - F - S` per food/ore category (G the gross total
+    including excavators, F the net effective chain flow, S the
+    summary) - whatever production the per-type model cannot see
+    is absorbed into C. The **reconciliation property** follows:
+    the category's net column sums to exactly the summary's
+    `food_hour`/`ore_hour` (whenever some post-chain entry is
+    positive), the report's structural test anchor.
   - Water/energy/waste: native = `*_hour` + outgoing - incoming
-    chain effects; after chains = `*_hour`.
+    chain effects; chains = net = `*_hour`.
 - **Balancing feeds an in-memory desired set**: each run computes the
-  generation model above per body (the after-chain net is native
-  minus outgoing plus incoming chain effects, per type, at
-  `resource_hour x percent`), then adds a desired chain (purpose
-  `balance`) from the largest-surplus body to the largest-deficit
-  body per resource type, skipping targets above 90% of that
-  category's storage.
+  generation model above per body, then adds a desired chain
+  (purpose `balance`) from the largest-surplus body to the
+  largest-deficit body per resource type, ranked by the
+  **net** column (post-chain, post-consumption), skipping targets
+  above 90% of that category's storage.
 - **Rates are multiples of 100/h**: the raw spread `int(delta / 2)`
   rounds **down** to a multiple of 100. A spread that rounds to zero
   (delta < 200/h) produces **no chain at all** - sub-100/h imbalances
@@ -85,14 +95,23 @@ exists in `Client.pm` and is kept there.
   every nonzero candidate distance is already at least 100/h (never
   trivial), and a desired rate recomputed at the same multiple is
   exactly zero distance (never a candidate).
-- **Never drive a planet's net negative**: a desired rate is capped at
-  the source body's net generation of that resource (native plus
-  incoming minus its other outgoing chains, **all reckoned at full
-  chain rate** - percent is ignored, so the guard holds even once
-  duty ships fully staff every chain), rounded down to a multiple of
-  100; a cap that floors below 100/h produces no chain. The guard
-  applies to every rate the mutation pass sets, so at no point does a
-  chain leave a planet's net production of its resource below zero.
+- **Never drive a planet's net negative**: a desired rate is capped
+  so the source's post-chain balance stays non-negative (**w/chains**)
+  and, for food/ore, so the category's positive post-chain pool
+  still covers local consumption (**net** stays non-negative).  All
+  reckoned on raw (full-rate, percent-ignored) flows so the guard
+  holds even once duty ships fully staff every chain:
+  1. per type, `rate <= raw_chains_t + current` - today's cap;
+  2. for food/ore, with consumption drawn post-chain
+     proportionally (a single type goes negative only when the
+     whole pool fails to cover `C`), the pool after conforming the
+     chain must still cover `C`:
+     `rate <= raw_chains_t + current - (C - P + max(0, raw_chains_t))`
+     when the bracket is positive; a rate of 0 that still cannot
+     cover `C` means no chain at all (deficit source).
+  Caps round down to a multiple of 100; a cap flooring below
+  100/h produces no chain. The guard applies to every rate the
+  mutation pass sets.
 - **Mutation pass** (only when `--update N` is passed; a plain run is
   report-only): fetch each source's cached `view_supply_chains`
   (which carries `max_supply_chains` = Trade Ministry effective level
@@ -145,29 +164,34 @@ The default mode - every run prints it, with or without `--update`:
   waste, ore, food). The category line carries the **aggregate
   rates**; the type lines under ore and food carry the **individual
   generation rates**.
-- Every line shows both figures on the same line: **native**
-  production (before chains: building sums for food/ore scaled to the
-  flow-corrected totals; `*_hour` plus outgoing minus incoming for
-  water/energy/waste) and **after-chain** net (native minus outgoing
-  plus incoming chain effects, percent capped at 100 - which for the
-  category totals is exactly the body summary's `*_hour`).
+- Every line shows three figures on the same line, mirroring the
+  server tick order (`specs/cargomaster_math_fix.md`): **native**
+  (step 1, local production: building sums for food/ore;
+  `*_hour` plus outgoing minus incoming for water/energy/waste),
+  **chains** (step 3, native adjusted by chain effects on effective
+  rates, percent capped at 100, stalled chains excluded), and
+  **net** (step 4, chains minus local consumption drawn
+  proportionally to each type's positive post-chain entry). For
+  food/ore the net column sums to exactly the body summary's
+  `food_hour`/`ore_hour`; for water/energy/waste chains = net =
+  the summary `*_hour`.
 - Water, energy, and waste are single-type categories and appear only
   as the category line; ore and food list every produced type, plus
-  types a chain touches (native 0, after chains > 0); types with no
+  types a chain touches (native 0, chains > 0); types with no
   production and no chain flow are omitted.
 - Type names are padded **after the colon** to the widest type label
   printed in the body's block (ores and foods share one width), so
-  every native and after-chain rate lines up vertically.
+  every column lines up vertically.
 
     Overlook:
-      water:  native    1200/h, after chains     900/h
-      energy: native     800/h, after chains     800/h
-      waste:  native      60/h, after chains      60/h
-      ore:    native    5000/h, after chains   4600/h
-        gold:    native    1250/h, after chains   1050/h
-        bauxite: native    1750/h, after chains   1750/h
-      food:   native    3000/h, after chains   2600/h
-        algae:   native    900/h, after chains    700/h
+      water:  native    1200/h, chains     900/h, net     900/h
+      energy: native     800/h, chains     800/h, net     800/h
+      waste:  native      60/h, chains      60/h, net      60/h
+      ore:    native    5000/h, chains   4600/h, net   4600/h
+        gold:    native    1250/h, chains   1050/h, net   1050/h
+        bauxite: native    1750/h, chains   1750/h, net   1750/h
+      food:   native    3000/h, chains   3000/h, net   2600/h
+        algae:   native     900/h, chains    900/h, net    700/h
 
 ### Chains report (only with `--show-chains`)
 

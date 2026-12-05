@@ -1,6 +1,7 @@
 # cargomaster math fix (three-stage tick model)
 
-Date: 2026-12-05.  Status: approved design, not yet implemented.
+Date: 2026-12-05.  Status: implemented (cargomaster.pl, its spec,
+README, and tests all carry the three-stage model).
 Supersedes the scaling-factor food/ore model in specs/cargomaster.md
 when implemented.
 
