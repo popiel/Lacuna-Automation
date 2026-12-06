@@ -13,3 +13,4 @@ missions/
 *.db
 *.sqlite
 *.sqlite3
+api-spec/
