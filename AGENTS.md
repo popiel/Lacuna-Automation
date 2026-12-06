@@ -25,6 +25,20 @@ definitions are in `../lacuna_server/mission/missions/*.mission`; each file's
 `max_university_level` is the highest university level at which the mission is
 still offered (see `bin/mission_check.pl`).
 
+A clone of the TLE Community OpenAPI specification lives in `api-spec/`
+inside this repo. Prefer it as the source for **basic API shapes**: the
+request/response payloads of every RPC are defined under
+`api-spec/src/spec/paths/` (e.g. `paths/buildings/shipyard.ts`,
+`paths/buildings/spaceport.ts`), with shared schemas in
+`api-spec/src/spec/components.ts` and path-building helpers in
+`api-spec/src/spec/chunks.ts`. Consult `../lacuna_server` only for
+**semantic detail questions** (when a dock is reserved, how build times
+stack, what an efficiency gate excludes), never for basic API shapes: it is
+a v2 codebase whose RPC method names differ from the live server (e.g. it
+registers `build_fleet`/`view_all_fleets` where the live server and
+`Client.pm` use `build_ship`/`view_all_ships`, as `log/` traffic proves),
+so its RPC layer misleads on anything shape-related.
+
 ## Running Perl
 
 Always run Perl scripts (and tests) through the repo wrapper, never by
