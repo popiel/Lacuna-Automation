@@ -100,7 +100,7 @@ exists in `Client.pm` and is kept there.
   or prerequisites, 1009 docks. A race between plan and build (a
   ship lands, a store dips) surfaces as one of these and costs at
   most one retry.
-- **Class-based, cargomaster style**: `Dockmaster->new(client =>
+- **Class-based, cargomaster style**: `Yardmaster->new(client =>
   ..., out => ..., args => ...)` receives the Client, an output
   wrapper (`emit`/`emit_debug`), and the parsed CLI; all state lives
   on the instance so tests inject fakes and no state leaks between
@@ -239,8 +239,8 @@ semantic detail.)
 ## Files
 
 - `yardmaster.pl` in the repo root - the class-based implementation
-  (`Dockmaster->new(client => ..., out => ..., args => ...)`;
-  `Dockmaster::Output` for emit/emit_debug; `package main` holds
+  (`Yardmaster->new(client => ..., out => ..., args => ...)`;
+  `Yardmaster::Output` for emit/emit_debug; `package main` holds
   only usage and the `main()` CLI parser).
 - `yardmaster.json.template`: the fleet file shape; the live
   `yardmaster.json` is gitignored.
