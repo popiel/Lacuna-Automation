@@ -69,11 +69,25 @@ our %FOOD_BUILDING_TYPES = (
 my %FOOD_TYPES = map { $_ => 1 } map { @$_ } values %FOOD_BUILDING_TYPES;
 
 # Building urls whose output is instance-dynamic rather than a class
-# constant (the Ore Ministry's production depends on its mining
-# platforms and ships).  They are always stat-scanned: a per-type
-# verdict learned from one instance must never skip another.
+# constant: the Ore Ministry's production depends on its mining
+# platforms and ships, and the Lost City of Tyleon parts produce at
+# the set's minimum effective level - zero while the set is
+# incomplete (the server applies that gate in LCOTa's
+# effective_level override, so every stats response already
+# carries it; no min-level computation happens client-side).  They
+# are always stat-scanned: a per-type verdict learned from one
+# instance must never skip another.
 our %ALWAYS_SCAN_URLS = (
   "/oreministry" => 1,
+  "/lcota" => 1,
+  "/lcotb" => 1,
+  "/lcotc" => 1,
+  "/lcotd" => 1,
+  "/lcote" => 1,
+  "/lcotf" => 1,
+  "/lcotg" => 1,
+  "/lcoth" => 1,
+  "/lcoti" => 1,
 );
 
 # Chain listing order for --show-chains: within one target's group the
@@ -262,9 +276,11 @@ sub native_rates {
   }
 
   # Step 1: local per-type production from the producer buildings.
+  # The stats response already reflects the server's own gating -
+  # effective_level caps at university level + 1 and, for the LCOT
+  # parts, at the set's minimum part level - so the instance's own
+  # level is the only argument needed.
   my $rows = ($data->{buildings} && $data->{buildings}{buildings}) || {};
-  my @tyleon = grep { (($rows->{$_}{name} || '') =~ /Tyleon/) } keys %$rows;
-  my $tyleon_min = @tyleon ? min(map { $rows->{$_}{level} || 0 } @tyleon) : undef;
 
   my %food_share;
   my $food_gross = 0;
@@ -278,9 +294,7 @@ sub native_rates {
       my $verdict = $self->{client}->building_type_verdict($url);
       next if $verdict && !($verdict->{food} || $verdict->{ore});
     }
-    my $stats_level
-      = (($row->{name} || '') =~ /Tyleon/) && defined $tyleon_min ? $tyleon_min : $level;
-    my $stats = $self->{client}->building_stats_for_level($url, $id, $stats_level);
+    my $stats = $self->{client}->building_stats_for_level($url, $id, $level);
     my $sb = $stats && $stats->{building} or next;
     $self->{client}->record_building_type_verdict($url, $sb);
     my $food_rate = $sb->{food_hour} || 0;

@@ -42,8 +42,14 @@ exists in `Client.pm` and is kept there.
   `food_hour`/`ore_hour` > 0 is a food/ore producer, covering Mine,
   Mining Ministry, the LCOT plans, and Beach permanents alike.
   Instance-dynamic types - the Ore Ministry, whose output depends on
-  its mining platforms - are always scanned (`%ALWAYS_SCAN_URLS`):
-  a verdict learned from one instance never skips another.
+  its mining platforms, and the Lost City of Tyleon parts, which
+  produce at the set's minimum effective level (zero while
+  incomplete - the server applies that gate in LCOTa's
+  effective_level override, so the stats response at the
+  instance's own level already carries it and no min-level
+  computation exists client-side) - are always scanned
+  (`%ALWAYS_SCAN_URLS`): a verdict learned from one instance never
+  skips another.
   - **Three-stage model** (per body, per type - the server tick
     order per `specs/cargomaster_math_fix.md`): **native** is local
     production `G_t` (step 1); **chains** is `E_t = G_t` minus

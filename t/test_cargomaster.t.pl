@@ -386,6 +386,69 @@ subtest 'stalled chains do not count as flow' => sub {
   is(scalar @gold_lines, 1, 'the stalled target shows no gold line');
 };
 
+subtest 'Tyleon parts always scan without level tricks' => sub {
+  plan tests => 5;
+  # A set at unequal levels: part A (level 5) produces 3000/h food
+  # splitting across the six LCOT food types; part B (level 3)
+  # produces nothing itself.  The stats call uses each instance's
+  # own level - the server gates part A's output to the set's
+  # minimum in its effective_level, so no client-side min-level
+  # computation is needed.
+  my ($cm, $out, $client) = cargomaster_under(world => {
+    planets => { 10 => 'Overlook' },
+    buildings => {
+      10 => {
+        901 => { name => 'Lost City of Tyleon (A)', level => 5, url => '/lcota' },
+        902 => { name => 'Lost City of Tyleon (B)', level => 3, url => '/lcotb' },
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+    },
+    stats => {
+      901 => { building => { food_hour => 3000 } },
+      902 => { building => { food_hour => -120 } },
+    },
+    status => {
+      10 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 3000, ore_hour => 0, ore => {} },
+    },
+    chains => { 10 => [] },
+  });
+
+  my ($a_call) = grep { $_->[2] == 901 } $client->calls_for('building_stats_for_level');
+  ok($a_call && $a_call->[3] == 5,
+     'part A is scanned at its own level, no min-level trick');
+  ok((grep { $_->[2] == 902 } $client->calls_for('building_stats_for_level')),
+     'part B is scanned though it produces nothing');
+  ok($out->find(qr/^    burger:\s+native\s+500\/h, chains\s+500\/h, net\s+500\/h$/),
+     'part A food splits across the six LCOT types');
+  ok($out->find(qr/^  food:\s+native\s+3000\/h, chains\s+3000\/h, net\s+3000\/h$/),
+     'the LCOT food reconciles with the status food_hour');
+
+  # An incomplete set probes as a non-producer (effective level 0,
+  # consumption still due), which would poison the verdict cache;
+  # the always-scan entry keeps every part probeable regardless.
+  my ($cm2, $out2, $client2) = cargomaster_under(world => {
+    planets => { 10 => 'Overlook' },
+    verdicts => { '/lcota' => { food => 0, ore => 0 } },
+    buildings => {
+      10 => {
+        901 => { name => 'Lost City of Tyleon (A)', level => 5, url => '/lcota' },
+        104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+      },
+    },
+    stats => {
+      901 => { building => { food_hour => -120, ore_hour => -120 } },
+    },
+    status => {
+      10 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => { 10 => [] },
+  });
+  is(scalar(grep { $_->[2] == 901 } $client2->calls_for('building_stats_for_level')), 1,
+     'an incomplete LCOT with a poisoned verdict is still scanned');
+};
+
 subtest 'type verdicts gate the stat scan' => sub {
   plan tests => 10;
   # Body 10: two Algae Croppers (producer type - every instance is
