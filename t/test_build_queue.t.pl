@@ -129,7 +129,7 @@ sub modest_cost {
 sub stats_client {
   my (%args) = @_;
   my $stats = $args{stats};
-  return FakeClient->new(responses => {
+  my $responses = {
     body_status => sub { $args{status} },
     building_stats_for_level => sub {
       my (undef, $url, $id, $level) = @_;
@@ -137,7 +137,10 @@ sub stats_client {
     },
     building_view_cached => { building => { upgrade => { can => 1 } } },
     building_upgrade => { building => { pending_build => { end => '01 01 2099 00:00:00 +0000' } } },
-  });
+  };
+  $responses->{empire_status} = sub { { tech_level => $args{tech_level} } }
+    if defined $args{tech_level};
+  return FakeClient->new(responses => $responses);
 }
 
 sub denied_client {
@@ -438,6 +441,47 @@ subtest 'upgrade_check' => sub {
   });
   $buildings = { buildings => { 1 => { %$building } } };
   is(upgrade_check($building), 'It forms naturally.', 'building_view denial returned verbatim');
+
+  # university cap: buildings at or beyond tech_level + 1 never reach the RPC
+  my $capped = make_building(
+    id => 3, name => 'Space Port', level => 12,
+    upgrade => { cost => modest_cost(), production => {} });
+  $client = stats_client(status => default_status(),
+                         stats => { 3 => { upgrade => $capped->{upgrade} } },
+                         tech_level => 11);
+  $buildings = { buildings => { 3 => { %$capped } } };
+  is(upgrade_check($capped),
+     'You cannot upgrade a building past level 12 (university level + 1).',
+     'building at tech level + 1 capped');
+
+  my $at_cap = make_building(
+    id => 4, name => 'Space Port', level => 11,
+    upgrade => { cost => modest_cost(), production => {} });
+  $client = stats_client(status => default_status(),
+                         stats => { 4 => { upgrade => $at_cap->{upgrade} } },
+                         tech_level => 11);
+  $buildings = { buildings => { 4 => { %$at_cap } } };
+  is(upgrade_check($at_cap), undef, 'building at tech level still passes the cap gate');
+
+  # no tech_level at all: the gate opens and the server stays the backstop
+  $client = FakeClient->new(responses => {
+    body_status => sub { default_status() },
+    building_stats_for_level => sub {
+      { building => { upgrade => { cost => modest_cost(), production => {} } } }
+    },
+    building_view_cached => { building => { upgrade => { can => 1 } } },
+  });
+  is(upgrade_check($capped), undef, 'missing empire_status response skips the cap');
+
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 3000 },
+    body_status => sub { default_status() },
+    building_stats_for_level => sub {
+      { building => { upgrade => { cost => modest_cost(), production => {} } } }
+    },
+    building_view_cached => { building => { upgrade => { can => 1 } } },
+  });
+  is(upgrade_check($capped), undef, 'empire_status without tech_level skips the cap');
   done_testing();
 };
 
@@ -479,6 +523,17 @@ subtest 'attempt_upgrade' => sub {
   my $died = '';
   eval { attempt_upgrade($b); 1 } or $died = $@;
   like($died, qr/boom/, 'non-RPC exceptions rethrown');
+
+  # university cap blocks locally: no upgrade RPC, no denial cache entry
+  my $capped = make_building(id => 6, name => 'Space Port', level => 12, url => '/spaceport',
+    upgrade => { cost => modest_cost(), production => {} });
+  $client = stats_client(status => default_status(), stats => {}, tech_level => 11);
+  $buildings = { buildings => { 6 => $capped } };
+  my ($up2, $msg2) = attempt_upgrade($capped);
+  is($msg2, 'You cannot upgrade a building past level 12 (university level + 1).', 'cap message returned');
+  ok(!$up2, 'no upgrade result for a capped building');
+  is(scalar $client->calls_for('building_upgrade'), 0, 'no upgrade RPC attempted');
+  is(scalar $client->calls_for('cache_building_denial'), 0, 'local refusal not cached as a denial');
   done_testing();
 };
 
@@ -731,6 +786,19 @@ subtest 'cmd_upgrade' => sub {
   @queue = ("upgrade 5 Tyleon\n");
   is(cmd_upgrade(0, '', 5, 'Tyleon', { quiet => 1 }), 'advance', 'missing Tyleon buildings no-op');
   is_deeply(\@queue, ["upgrade 5 Tyleon\n"], 'queue untouched without Tyleon buildings');
+
+  # university cap: the matched building is never attempted
+  my $senior = make_building(id => 13, name => 'Space Port', level => 12, url => '/spaceport',
+    upgrade => { cost => modest_cost(), production => {} });
+  $buildings = { buildings => { 13 => $senior } };
+  $client = stats_client(status => default_status(),
+                         stats => { 13 => { upgrade => $senior->{upgrade} } },
+                         tech_level => 11);
+  @builds = ();
+  @queue = ("upgrade 12 Space Port\n");
+  is(cmd_upgrade(0, '', 12, 'Space Port', { quiet => 0 }), 'advance', 'capped upgrade advances');
+  is($queue[0], "-upgrade 12 Space Port\n", 'capped upgrade marked quiet');
+  is(scalar $client->calls_for('building_upgrade'), 0, 'no upgrade RPC for a capped building');
   done_testing();
 };
 
@@ -819,6 +887,19 @@ subtest 'cmd_require' => sub {
   is(cmd_require(0, '3x', 5, 'Mine', { quiet => 0 }), 'advance', 'denied require upgrade advances');
   is($queue[0], "-require 3x 5 Mine\n", 'denied require upgrade marked');
   is(scalar $client->calls_for('building_upgrade'), 0, 'no upgrade RPC for a denied require');
+
+  # university cap: the require-upgrade is never attempted
+  my $deep = make_building(id => 50, name => 'Mine', level => 7, url => '/mine7c',
+    upgrade => { cost => modest_cost(), production => {} });
+  $buildings = { buildings => { 50 => $deep } };
+  $client = stats_client(status => default_status(),
+                         stats => { 50 => { upgrade => $deep->{upgrade} } },
+                         tech_level => 6);
+  @builds = ();
+  @queue = ("require 8 Mine\n");
+  is(cmd_require(0, undef, 8, 'Mine', { quiet => 0 }), 'advance', 'capped require upgrade advances');
+  is($queue[0], "-require 8 Mine\n", 'capped require upgrade marked');
+  is(scalar $client->calls_for('building_upgrade'), 0, 'no upgrade RPC for a capped require');
   done_testing();
 };
 
@@ -958,6 +1039,21 @@ subtest 'cmd_sacrifice' => sub {
   @queue = ("sacrifice 5 Mine\n");
   is(cmd_sacrifice(0, '', 5, 'Mine', { quiet => 0 }), 'advance', 'plans failure counts buildings only');
   is($queue[0], "-sacrifice 5 Mine\n", 'halls from buildings alone marked insufficient');
+
+  # university cap: the sacrifice upgrade is never attempted
+  my $sp = make_building(id => 11, name => 'Space Port', level => 12, url => '/spaceport',
+    upgrade => { cost => modest_cost(), production => {} });
+  $buildings = { buildings => { 11 => $sp, 8 => $halls1, 9 => $halls2, 10 => $halls3 } };
+  $client = FakeClient->new(responses => {
+    body_plans => { plans => [ { name => 'Halls of Vrbansk', quantity => 20 } ] },
+    empire_status => { tech_level => 11 },
+    building_upgrade => { building => { pending_build => { end => '01 01 2099 00:00:00 +0000' } } },
+  });
+  @builds = ();
+  @queue = ("sacrifice 12 Space Port\n");
+  is(cmd_sacrifice(0, '', 12, 'Space Port', { quiet => 0 }), 'advance', 'capped sacrifice advances');
+  is($queue[0], "-sacrifice 12 Space Port\n", 'capped sacrifice marked quiet');
+  is(scalar $client->calls_for('building_upgrade'), 0, 'capped sacrifice makes no upgrade RPC');
   done_testing();
 };
 
@@ -1571,6 +1667,40 @@ subtest 'cmd_resources' => sub {
     my @c = $client->calls_for('building_upgrade');
     is(scalar @c, 1, 'no near limit fires for the ignored resource');
     is($c[0]->[2], 11, 'food producer wins instead of any storage');
+    done_testing();
+  };
+
+  subtest 'university cap moves the ranking on' => sub {
+    my $capped = make_building(id => 31, name => 'Geo Energy Plant', level => 12, energy_hour => 10,
+      url => '/geoenergyplant',
+      upgrade => { cost => modest_cost(energy => 0, time => 7200), production => { energy_hour => 15 } });
+    my $fission = make_building(id => 32, name => 'Fission Reactor', level => 5, energy_hour => 10,
+      url => '/fission',
+      upgrade => { cost => modest_cost(energy => 0, time => 7200), production => { energy_hour => 12 } });
+    reset_state(queue => ["resources\n"]);
+    $buildings = { buildings => { 31 => $capped, 32 => $fission } };
+    $client = stats_client(status => default_status(),
+                           stats => { 31 => { upgrade => $capped->{upgrade} },
+                                      32 => { upgrade => $fission->{upgrade} } },
+                           tech_level => 11);
+    capture { cmd_resources(0, '', { quiet => 0 }) };
+    my @c = $client->calls_for('building_upgrade');
+    is_deeply($c[-1], ['building_upgrade', '/fission', 32],
+              'capped top candidate skipped, next best upgraded');
+
+    # every candidate capped: nothing to upgrade
+    reset_state(queue => ["resources\n"]);
+    my $capped2 = make_building(id => 33, name => 'Fission Reactor', level => 12, energy_hour => 10,
+      url => '/fission2',
+      upgrade => { cost => modest_cost(energy => 0, time => 7200), production => { energy_hour => 12 } });
+    $buildings = { buildings => { 31 => $capped, 33 => $capped2 } };
+    $client = stats_client(status => default_status(),
+                           stats => { 31 => { upgrade => $capped->{upgrade} },
+                                      33 => { upgrade => $capped2->{upgrade} } },
+                           tech_level => 11);
+    capture { cmd_resources(0, '', { quiet => 0 }) };
+    is($queue[0], "-resources\n", 'all candidates capped marks the command');
+    is(scalar $client->calls_for('building_upgrade'), 0, 'no upgrade RPC when every candidate is capped');
     done_testing();
   };
   done_testing();

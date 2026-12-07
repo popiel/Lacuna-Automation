@@ -17,6 +17,7 @@ set /a HHN=100%HH% %% 100
 if %MMN% LSS 5 (
   C:\Strawberry\perl\bin\perl.exe probe_hunter.pl --zone "2|-3" --zone "3|-3" --body Overlook --body Noseeum >> "logs\probe_hunter.log" 2>&1
     REM C:\Strawberry\perl\bin\perl.exe missionary.pl --exclude-body Noseeum >> "logs\missionary.log" 2>&1
+  C:\Strawberry\perl\bin\perl.exe yardmaster.pl >> "logs\build_queue.log" 2>&1
   echo ======== trashman started %date% %time% >> "logs\trashman.log"
   C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Confidence --time=55m >> "logs\trashman.log" 2>&1
   C:\Strawberry\perl\bin\perl.exe trashman.pl --body=Firendly --time=55m >> "logs\trashman.log" 2>&1

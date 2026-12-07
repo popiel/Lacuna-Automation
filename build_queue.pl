@@ -438,6 +438,15 @@ sub cmd_sacrifice {
     #     sleep(16);
     #   }
     # }
+    my $cap = university_cap_reason($target);
+    if ($cap) {
+      emit("Cannot upgrade $target->{level} $name: $cap") unless $flags->{quiet} && $sleepy;
+      if ($queue[$j] !~ /^\-/) {
+        splice(@queue, $j, 1, "-$queue[$j]");
+        write_queue();
+      }
+      return 'advance';
+    }
     emit("Sacrificing ".($target->{level}+1)." halls to upgrade $name");
     my $upgrade = $client->building_upgrade($target->{url}, $target->{id});
     # $client->halls_sacrifice($halls[0]{id}, $target->{id});
@@ -716,7 +725,10 @@ sub cmd_resources {
 
   @buildings = sort { $b->{payoff_ratio} <=> $a->{payoff_ratio} } @buildings;
   # my $building = $buildings[0];
-  my $building = first { upgrade_check($_) !~ /You can't upgrade.*naturally/ } @buildings;
+  # University-capped candidates are skipped too, so the ranking moves
+  # on to the next-best building instead of picking one that can only
+  # fail at the attempt.
+  my $building = first { upgrade_check($_) !~ /You can't upgrade.*naturally|You cannot upgrade a building past level/ } @buildings;
   unless ($building) {
     emit("No upgradable buildings for resource $type!") unless $flags->{quiet} && $sleepy;
     if ($queue[$j] !~ /^\-/) {
@@ -752,12 +764,32 @@ sub cmd_resources {
 
 # --- helpers -----------------------------------------------------------------
 
+# The server refuses to upgrade any building whose level has reached
+# university level + 1 (error 1013, has_met_upgrade_prereqs in the
+# server clone).  Answer with the server's own refusal text locally so
+# no RPC is spent on a doomed attempt.  tech_level - the highest level
+# the University has reached - rides the cached empire status, which
+# Client::call refreshes from every RPC response, so it is always
+# current.  When it is unavailable the check is skipped and the server
+# remains the backstop.
+sub university_cap_reason {
+  my $building = shift;
+  my $tech_level = eval { $client->empire_status->{tech_level} };
+  return unless defined $tech_level;
+  return sprintf("You cannot upgrade a building past level %d (university level + 1).",
+                 $tech_level + 1)
+    if ($building->{level} || 0) >= $tech_level + 1;
+  return;
+}
+
 sub upgrade_check {
   my $building = shift;
   my $side_effects = shift;
   return "Undefined building." unless $building;
   return "Efficiency is $building->{efficiency}%; repair before upgrading."
     if defined $building->{efficiency} && $building->{efficiency} < 100;
+  my $cap = university_cap_reason($building);
+  return $cap if $cap;
   $building = populate_building_with_production($building);
   my @buildings = values(%{$buildings->{buildings}});
   my $depot = List::Util::first { $_->{url} =~ /subspacesupplydepot/ } @buildings;

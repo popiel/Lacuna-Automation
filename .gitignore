@@ -1,4 +1,5 @@
 config.json
+yardmaster.json
 cron_target
 cron_target_*
 log
