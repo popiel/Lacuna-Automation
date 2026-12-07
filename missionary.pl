@@ -1431,6 +1431,13 @@ sub nearest_body_with_docked {
   return ($best_body, $best_ship);
 }
 
+sub mark_ship_in_flight {
+  my ($ship, $mv) = @_;
+  $ship->{task} = 'Travelling';
+  $ship->{to} = { name => $mv->{target_name}, x => $mv->{x}, y => $mv->{y} } if $mv;
+  return;
+}
+
 sub send_fleet_movement {
   my ($entry, $mv, $ships_by_body) = @_;
   my $rec = $entry->{rec};
@@ -1446,6 +1453,7 @@ sub send_fleet_movement {
       x => $mv->{x}, y => $mv->{y}, ship_id => $ship->{id},
       result => 'simulated', eta => time() + 3600,
     });
+    mark_ship_in_flight($ship, $mv);
     return 'simulated';
   }
   my $result = eval { $client->send_ship($ship->{id}, { x => $mv->{x}, y => $mv->{y} }) };
@@ -1453,8 +1461,10 @@ sub send_fleet_movement {
     emit("send $mv->{ship_type} to $mv->{target_name}: " . $e->error, "send");
     record_action($rec, {
       action => 'send', ship_type => $mv->{ship_type}, x => $mv->{x}, y => $mv->{y},
+      ship_id => $ship->{id},
       result => 'error: ' . $e->error,
     });
+    mark_ship_in_flight($ship) if $e->error =~ /ship is busy/i;
     return 'error';
   }
   die $@ if $@;
@@ -1463,6 +1473,7 @@ sub send_fleet_movement {
     action => 'send', ship_type => $mv->{ship_type}, x => $mv->{x}, y => $mv->{y},
     ship_id => $ship->{id}, result => 'ok', eta => $eta,
   });
+  mark_ship_in_flight($ship, $mv);
   emit(sprintf("sent ship %d, arrives %s", $ship->{id}, Client::format_time($eta)));
   return 'sent';
 }
@@ -1567,7 +1578,7 @@ sub transfer_ships {
   my ($entry, $specs, $anchor_id, $ships_by_body, $body_ids) = @_;
   my $rec = $entry->{rec};
   my $would = mirror_consume($ships_by_body->{$anchor_id} || [], $specs, 'name');
-  return 'ok' unless $would->{pass};
+  return 'ok' if $would->{pass};
   my $have = scalar @{$would->{ids}};
   my $need = sum(map { $_->{quantity} } @{merge_specs($specs)});
   return 'ok' if $have >= $need;
@@ -1594,6 +1605,7 @@ sub transfer_ships {
         if ($noaction) {
           record_action($rec, { action => 'transfer', ship_id => $ship->{id},
                                  result => 'simulated', eta => time() + 3600 });
+          mark_ship_in_flight($ship);
           $moved++;
           $slots--;
           next;
@@ -1607,6 +1619,7 @@ sub transfer_ships {
         my $eta = Client::parse_time($result->{ship}{date_arrives}) || (time() + 3600);
         record_action($rec, { action => 'transfer', ship_id => $ship->{id},
                               result => 'ok', eta => $eta });
+        mark_ship_in_flight($ship);
         $moved++;
         $slots--;
       }
@@ -1645,6 +1658,7 @@ sub push_cargo {
     if ($noaction) {
       record_action($rec, { action => 'push', kind => $kind, from => $body_id,
                              result => 'simulated' });
+      mark_ship_in_flight($ship);
       return 'simulated';
     }
     my $result = eval {
@@ -1658,6 +1672,7 @@ sub push_cargo {
     my $eta = Client::parse_time(($result->{ship} || $result->{fleet} || {})->{date_arrives});
     record_action($rec, { action => 'push', kind => $kind, from => $body_id,
                            result => 'ok', eta => $eta });
+    mark_ship_in_flight($ship);
     return 'pushed';
   }
   return '';
@@ -1710,6 +1725,9 @@ sub fulfill_missions {
         $pending++;
         $hard_blocker = 1;
         push @short, "no $mv->{ship_type} for fleet movement";
+      }
+      elsif ($result eq 'error') {
+        $pending++;
       }
     }
 
