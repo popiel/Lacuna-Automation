@@ -112,10 +112,14 @@ cargomaster [--body Name] [--exclude-body Name] [--update N] [--show-chains]
     --exclude-body / -x  a body invisible to balancing - never a chain
                          source or target, but still reported (repeatable)
     --update N           conform up to N chains to the desired balance:
-                         for each resource the largest net producer ships
-                         to the smallest net consumer, in coarse 100/h
-                         rates, never driving the source negative, and
-                         skipping targets whose storage is above 90%
+                         for each resource every surplus body ships to
+                         every deficit body, equalizing all colonies'
+                         net rates at one common level, in coarse
+                         100/h rates, never driving any planet
+                         negative; a source out of chain slots
+                         re-routes through intermediates (cheapest
+                         duty-capacity premium first), and skipping
+                         targets whose storage is above 90%
     --show-chains        list every active chain per planet - target,
                          resource, rate, stalled chains marked - grouped
                          by target then resource category, with the

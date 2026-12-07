@@ -581,6 +581,7 @@ sub build_desired {
   $self->init_plan_state(\@ids);
   $self->plan_type(\%desired, $_, \@ids)
     for sort keys %{ $self->{type_category} };
+  $self->fit_slots(\%desired);
   return \%desired;
 }
 
@@ -796,6 +797,200 @@ sub removal_is_safe {
   return $pool_after >= $cons ? 1 : 0;
 }
 
+# The body's post-plan raw entry for a type: the scan-time raw_net
+# adjusted by every planned pair touching the body (outflow debits,
+# inflow credits).
+sub plan_entry {
+  my ($self, $body_id, $type) = @_;
+  my $raw = $self->{body}{$body_id}{raw_net}{$type} || 0;
+  my $plan = $self->{plan};
+  return $raw - ($plan->{adj_out}{$body_id}{$type} || 0)
+            + ($plan->{adj_in}{$body_id}{$type} || 0);
+}
+
+# Euclidean distance between two bodies' star-map coordinates (both
+# are already in the cached body statuses; no RPC).
+sub body_distance {
+  my ($self, $a, $b) = @_;
+  my $sa = $self->{body}{$a}{status};
+  my $sb = $self->{body}{$b}{status};
+  return undef unless $sa && $sb
+    && defined $sa->{x} && defined $sa->{y}
+    && defined $sb->{x} && defined $sb->{y};
+  return sqrt(($sa->{x} - $sb->{x}) ** 2 + ($sa->{y} - $sb->{y}) ** 2);
+}
+
+# The duty-capacity premium a daisy step adds over the direct chain:
+# d(S,M) + d(M,T) - d(S,T) - zero when the intermediate sits on the
+# line between source and target, never negative (a metric's triangle
+# inequality - the server pools duty capacity as 2 x distance x rate
+# per chain, and the constant factor cancels).  The server also
+# scales distance by 100 and folds the map's wrap-around in; both
+# are constant for colonies far from the map seams, so plain
+# euclidean is the comparison metric.  Undef when any participant's
+# coordinates are unknown.
+sub re_route_cost {
+  my ($self, $src, $via, $tgt) = @_;
+  my $d_via = $self->body_distance($src, $via);
+  my $d_out = $self->body_distance($via, $tgt);
+  my $d_dir = $self->body_distance($src, $tgt);
+  return undef unless defined $d_via && defined $d_out && defined $d_dir;
+  return $d_via + $d_out - $d_dir;
+}
+
+# Slot fitting: sources whose desired chains exceed their Trade
+# Ministry's slot limit re-route the excess through intermediaries -
+# daisy chains - before anything else gives way.  A step moves one
+# target's direct pair S->T to a forwarding pair M->T, where M is a
+# target of the same type already receiving from S, holds a Trade
+# Ministry, and has a free slot: the S->M leg grows by the moved
+# rate, S spends one less chain, M spends one forwarding.  Straight
+# lines always beat two legs in total duty capacity, so the premium
+# each step adds is minimized globally - the cheapest feasible step
+# anywhere applies first.  Forwarding never worsens the
+# intermediate: its per-type entry only grows (the inflow pays for
+# the extra outflow), so the sole guard is that the entry stays
+# non-negative; a legacy chain on the forwarding pair fatter than
+# the moved rate is a shrink for the target and needs the target
+# floor.  One intermediate hop only.  A re-routed pair carrying an
+# existing chain becomes a rate-0 desired entry - a delete action.
+# A source still over its limit after re-routing keeps its
+# largest-rate pairs and drops the rest with a visible warning.
+sub fit_slots {
+  my ($self, $desired) = @_;
+  my $plan = $self->{plan};
+  my (%count, %max);
+  for my $pair (values %$desired) {
+    next unless $pair->{rate} > 0;
+    $count{$pair->{source}}++;
+  }
+  for my $id (@{ $plan->{ids} }) {
+    $max{$id} = $self->{views}{$id}{max_supply_chains} || 15;
+  }
+
+  while (1) {
+    my @overs = sort grep { ($count{$_} || 0) > ($max{$_} || 15) } keys %count;
+    last unless @overs;
+    my @cands;
+    for my $src (@overs) {
+      my %by_type;
+      for my $pair (values %$desired) {
+        next unless $pair->{source} == $src && $pair->{rate} > 0;
+        push @{ $by_type{$pair->{resource}} }, $pair;
+      }
+      for my $type (sort keys %by_type) {
+        my @pairs = @{ $by_type{$type} };
+        next unless @pairs >= 2;
+        for my $m_pair (@pairs) {
+          my $m = $m_pair->{target};
+          next unless $self->{body}{$m}{trade_id};
+          next unless ($count{$m} || 0) < ($max{$m} || 15);
+          for my $t_pair (@pairs) {
+            my $t = $t_pair->{target};
+            next if $t == $m;
+            my $r = $t_pair->{rate};
+            my $premium = $self->re_route_cost($src, $m, $t);
+            next unless defined $premium;
+            my $key_mt = "$m|$t|$type";
+            # A legacy chain on the forwarding pair counts against
+            # the intermediate's entry only until adopted; the entry
+            # never drops below its pre-step value either way.
+            my $before_mt = exists $desired->{$key_mt} ? $desired->{$key_mt}{rate} : undef;
+            my $c_mt = $self->pair_current($m, $t, $type);
+            my $entry_m = $self->plan_entry($m, $type)
+                         + (defined $before_mt ? 0 : $c_mt);
+            if ($entry_m < 0) {
+              $self->{out}->emit_debug(sprintf(
+                "re-route %s via %s rejected: entry %d",
+                $type, $self->{body}{$m}{name} || $m, $entry_m));
+              next;
+            }
+            if (!defined $before_mt && $c_mt > $r) {
+              # The legacy M->T chain is fatter than the forwarding
+              # rate: a shrink for T, excluding the moved pair's own
+              # planned inflow.
+              my $adj_t = ($plan->{adj_in}{$t}{$type} || 0)
+                        - ($r - $self->pair_current($src, $t, $type));
+              next unless $self->removal_is_safe($t, $type, $c_mt - $r, $adj_t);
+            }
+            push @cands, {
+              cost => $r * $premium, src => $src, type => $type,
+              m => $m, t => $t, rate => $r,
+            };
+          }
+        }
+      }
+    }
+    last unless @cands;
+    my ($best) = sort {
+      $a->{cost} <=> $b->{cost}
+        || $a->{src} <=> $b->{src}
+        || $a->{type} cmp $b->{type}
+        || $a->{m} <=> $b->{m}
+        || $a->{t} <=> $b->{t}
+    } @cands;
+    my ($src, $m, $t, $type, $r) = @{$best}{qw(src m t type rate)};
+    my $key_sm = "$src|$m|$type";
+    my $key_st = "$src|$t|$type";
+    my $key_mt = "$m|$t|$type";
+    my $before_mt = exists $desired->{$key_mt} ? $desired->{$key_mt}{rate} : undef;
+    my $c_st = $self->pair_current($src, $t, $type);
+    my $c_mt = $self->pair_current($m, $t, $type);
+    # Rates: the S->M leg grows, the direct pair dies (a rate-0
+    # entry when an existing chain must be deleted), and the
+    # forwarding pair takes over.
+    $desired->{$key_sm}{rate} += $r;
+    if ($c_st > 0) {
+      $desired->{$key_st} = { source => $src, target => $t, resource => $type, rate => 0 };
+    } else {
+      delete $desired->{$key_st};
+    }
+    if (defined $before_mt) {
+      $desired->{$key_mt}{rate} += $r;
+    } else {
+      $desired->{$key_mt} = { source => $m, target => $t, resource => $type, rate => $r };
+    }
+    # Flows: S's total outflow is unchanged (moved, not added); M's
+    # entry only grows; T's inflow is unchanged except for whatever
+    # the adopted legacy chain carried.
+    $plan->{adj_out}{$src}{$type} += $r;
+    $plan->{adj_in}{$m}{$type} += $r;
+    $plan->{adj_out}{$src}{$type} -= $r;
+    $plan->{adj_in}{$t}{$type} -= $r;
+    my $mt_delta = defined $before_mt ? $r : ($r - $c_mt);
+    $plan->{adj_out}{$m}{$type} += $mt_delta;
+    $plan->{adj_in}{$t}{$type} += $mt_delta;
+    $count{$src}--;
+    $count{$m}++;
+    $self->{out}->emit_debug(sprintf(
+      "re-routed %s: %s -> %s via %s at %d/h (premium %.0f)",
+      $type, $self->{body}{$src}{name}, $self->{body}{$t}{name},
+      $self->{body}{$m}{name}, $r, $best->{cost}));
+  }
+
+  # Last resort: a source still over its limit keeps its largest-rate
+  # pairs; the dropped plan entries vanish (existing chains on them
+  # are left alone) and the shortfall waits for a run with room.
+  my @overs = sort grep { ($count{$_} || 0) > ($max{$_} || 15) } keys %count;
+  for my $src (@overs) {
+    my $max = $max{$src} || 15;
+    my @mine = sort {
+      $b->{rate} <=> $a->{rate}
+        || join('|', $a->{target}, $a->{resource})
+           cmp join('|', $b->{target}, $b->{resource})
+    } grep { $_->{source} == $src && $_->{rate} > 0 } values %$desired;
+    my $keep = min($max, scalar @mine);
+    for my $pair (@mine[$keep .. $#mine]) {
+      delete $desired->{"$pair->{source}|$pair->{target}|$pair->{resource}"};
+      $self->{out}->emit(sprintf(
+        "slot pressure on %s: dropping planned %s -> %s at %d/h this run",
+        $self->{body}{$src}{name}, $pair->{resource},
+        $self->{body}{$pair->{target}}{name} || $pair->{target}, $pair->{rate}));
+    }
+  }
+  return;
+}
+
 sub mutation_pass {
   my ($self, $desired) = @_;
   my $limit = $self->{update};
@@ -806,6 +1001,15 @@ sub mutation_pass {
     my $view = $self->{views}{ $d->{source} } or next;
     my ($chain) = $self->find_chain_in_view($view, $d->{target}, $d->{resource});
     my $current = ($chain && $chain->{resource_hour}) || 0;
+    if (($d->{rate} || 0) == 0) {
+      # A re-routed-away pair: the chain itself must go.  Deletes
+      # free a slot, so they are never crowded out of a source's
+      # keep-list.
+      next unless $current;
+      push @candidates, { %$d, current => $current, distance => $current,
+                          chain => $chain, delete => 1 };
+      next;
+    }
     my $distance = abs($d->{rate} - $current);
     next unless $distance;
     push @candidates, { %$d, current => $current, distance => $distance, chain => $chain };
@@ -820,8 +1024,11 @@ sub mutation_pass {
       $b->{rate} <=> $a->{rate}
         || join('|', $a->{target}, $a->{resource}) cmp join('|', $b->{target}, $b->{resource})
     } @{ $by_source{$source} };
-    my $keep = min($max, scalar @sorted);
-    push @desired_list, @sorted[0 .. $keep - 1];
+    my @deletes = grep { ($_->{rate} || 0) == 0 } @sorted;
+    my @conforms = grep { ($_->{rate} || 0) > 0 } @sorted;
+    my $keep = min($max, scalar @conforms);
+    push @desired_list, @deletes;
+    push @desired_list, @conforms[0 .. $keep - 1] if $keep > 0;
   }
   my @actions = sort {
     $b->{distance} <=> $a->{distance}
@@ -842,6 +1049,13 @@ sub apply_action {
   my ($self, $desired_keys, $action) = @_;
   my $source = $action->{source};
   my $view = $self->{views}{$source} or return;
+  if (($action->{rate} || 0) == 0) {
+    # A planned delete (a re-routed pair): the direct chain goes, the
+    # forwarding pair carries the flow from now on.
+    my ($chain) = $self->find_chain_in_view($view, $action->{target}, $action->{resource});
+    return $self->apply_delete($source, $chain) if $chain;
+    return;
+  }
   my $max = $view->{max_supply_chains} || 15;
   if (my ($chain) = $self->find_chain_in_view($view, $action->{target}, $action->{resource})) {
     return $self->apply_update($source, $chain, $action);

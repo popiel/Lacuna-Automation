@@ -16,8 +16,9 @@ exists in `Client.pm` and is kept there.
 - **Empire balancing**: the same computation feeds a desired set -
   per resource type, chains from every surplus body to every deficit
   body, sized to equalize all colonies' net columns at one common
-  level (straight-line chains; see the mutation pass for slot
-  handling).
+  level.  Straight-line chains are preferred; a source out of chain
+  slots re-routes the excess through intermediates (cheapest added
+  duty capacity first).
 - **Mutation on request only**: chains change only with an explicit
   `--update N` (up to N chains, the desired-rate-furthest-from-current
   first). Without it the run is report-only, and no chain is ever
@@ -104,6 +105,30 @@ exists in `Client.pm` and is kept there.
   all deficits converge on the common level together).  Bodies above
   90% of a category's storage never receive but may still ship; a
   Trade Ministry is required to ship, never to receive.
+- **Slot fitting (daisy re-routing)**: after the type loop, a source
+  whose desired chains exceed its `max_supply_chains` (Trade Ministry
+  effective level x 3) re-routes the excess before anything else
+  gives way.  One step moves one target's direct pair S->T to a
+  forwarding pair M->T, where M is a target of the same type already
+  receiving from S, holds a Trade Ministry, and has a free slot; the
+  S->M leg grows by the moved rate, so S spends one less chain and M
+  spends one forwarding.  Straight lines always beat two legs in total
+  duty capacity (the server pools capacity as `2 x distance x rate`
+  per chain, so a daisy's premium is the triangle-inequality slack),
+  and steps apply globally cheapest-first - every over-slot source's
+  candidates compete on `rate x (d(S,M) + d(M,T) - d(S,T))`,
+  euclidean on the cached body coordinates.  One intermediate hop
+  only; intermediates are receiving targets only.  Forwarding never
+  worsens the intermediate (its per-type entry only grows - the
+  inflow pays for the extra outflow), so the sole guard is the entry
+  staying non-negative; a legacy chain on the forwarding pair fatter
+  than the moved rate is a shrink for the target and needs the target
+  floor.  A re-routed pair carrying an existing chain becomes a
+  **rate-0 desired entry - a delete action** (targets are immutable,
+  so redirect = delete + the forwarding pair).  A source still over
+  its limit after re-routing keeps its largest-rate pairs and drops
+  the rest with a visible warning; the shortfall waits for a run
+  with room.
 - **Rates are multiples of 100/h**: every planned pair rate is the
   pair's current rate plus its allocated increment, rounded **down**
   to a multiple of 100 - a rate that rounds below 100 (or lands on
@@ -143,10 +168,14 @@ exists in `Client.pm` and is kept there.
   1. Candidate list: for each desired chain, `current` is the matching
      existing chain's `resource_hour` (0 if none); the **distance** is
      `abs(desired - current)`. Already-conformed chains (zero
-     distance) drop out.
+     distance) drop out. A **rate-0 desired entry** (a re-routed pair
+     whose direct chain must go) is a delete candidate with distance
+     `current`; it applies only when the chain still exists at
+     action time.
   2. **Desired List**: per source, keep only the
      `max_supply_chains` largest-rate chains from that source's
-     view.
+     view - deletes are exempt (they free a slot, so they never
+     crowd out a conform).
   3. **Action List**: sort by distance descending and keep at most the
      `--update N` chains whose desired rate is furthest from the
      current rate - at most N mutations (worst case, all delete+create
@@ -356,10 +385,14 @@ server.)
 - Duty ships run short on a source: `percent_transferred` sits below 100
   and the chain moves slower than its rate until the operator parks
   more or bigger supply ships there.
-- Chain slots exhausted on a source: the replacement algorithm picks the
-  best victim - same resource first, then the highest transfer rate -
-  among existing chains not in the Desired List; if every slot is
-  desired, the extra action is silently dropped this run.
+- Chain slots exhausted on a source: slot fitting first re-routes the
+  excess through intermediaries (above); only when no feasible
+  re-route exists does the source keep its largest-rate pairs and
+  drop the rest with a visible warning, and only then does the
+  replacement algorithm pick the best victim - same resource first,
+  then the highest transfer rate - among existing chains not in the
+  Desired List; if every slot is desired, the extra action is
+  silently dropped this run.
 - Balance flow targeting: per resource type every shippable body
   above the common level sources chains and every receivable body
   below it receives one, sized toward the level; targets above 90% of
@@ -378,6 +411,17 @@ server.)
   name resolves to nothing, warns, and is ignored; no balance chain
   references it, and a lingering existing chain to it can only be
   displaced by the replacement algorithm.
+- Daisy re-routing limits: one intermediate hop only, and the
+  intermediate must already receive that resource from the
+  over-slot source (a pure waypoint gets nothing from the fat leg
+  passing through).  Distances are plain euclidean on the cached
+  body coordinates - the server also scales by a constant 100 and
+  folds the map's wrap-around into its own capacity formula, both
+  constant for colonies far from the map seams; candidates with
+  unknown coordinates are skipped.  The transition run may still
+  need the replacement algorithm: the desired set is fitted to
+  slot limits, but unplanned existing chains occupy real slots
+  until they are conformed, deleted, or victimized.
 
 ## Files
 

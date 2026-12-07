@@ -136,6 +136,11 @@ sub world_client {
   };
   my $excavators = $args{excavators} || {};
   my $verdicts = $args{verdicts} || {};
+  # max_chains: a scalar caps every body; a hashref caps only the
+  # listed bodies (others default to 15).
+  my $maxes = ref($args{max_chains}) eq 'HASH' ? $args{max_chains} : undef;
+  my $default_max = defined($args{max_chains}) && !ref($args{max_chains})
+                  ? $args{max_chains} : 15;
   my $state = {
     chains  => $args{chains} || {
       10 => [
@@ -146,7 +151,11 @@ sub world_client {
       ],
     },
     next_id => 500,
-    max     => $args{max_chains} // 15,
+    max     => $default_max,
+    maxes   => $maxes,
+  };
+  my $max_for = sub {
+    return $state->{maxes} ? ($state->{maxes}{ $_[0] } // $state->{max}) : $state->{max};
   };
   my $client = FakeClient->new(
     buildings => $buildings,
@@ -178,7 +187,7 @@ sub world_client {
       supply_chains => sub {
         my ($self, $body_id) = @_;
         return { supply_chains => [ map { {%$_} } @{ $state->{chains}{$body_id} || [] } ],
-                 max_supply_chains => $state->{max} };
+                 max_supply_chains => $max_for->($body_id) };
       },
       create_supply_chain => sub {
         my ($self, $body_id, $target, $resource, $rate, $purpose, $missions) = @_;
@@ -187,7 +196,7 @@ sub world_client {
                       percent_transferred => 100, stalled => 0 };
         push @{ $state->{chains}{$body_id} ||= [] }, $chain;
         return { supply_chains => [ map { {%$_} } @{ $state->{chains}{$body_id} } ],
-                 max_supply_chains => $state->{max} };
+                 max_supply_chains => $max_for->($body_id) };
       },
       update_supply_chain => sub {
         my ($self, $body_id, $chain_id, $resource, $rate) = @_;
@@ -197,14 +206,14 @@ sub world_client {
           $chain->{resource_hour} = $rate if defined $rate;
         }
         return { supply_chains => [ map { {%$_} } @{ $state->{chains}{$body_id} || [] } ],
-                 max_supply_chains => $state->{max} };
+                 max_supply_chains => $max_for->($body_id) };
       },
       delete_supply_chain => sub {
         my ($self, $body_id, $chain_id) = @_;
         $state->{chains}{$body_id}
           = [ grep { $_->{id} != $chain_id } @{ $state->{chains}{$body_id} || [] } ];
         return { supply_chains => [ map { {%$_} } @{ $state->{chains}{$body_id} } ],
-                 max_supply_chains => $state->{max} };
+                 max_supply_chains => $max_for->($body_id) };
       },
     },
   );
@@ -930,6 +939,152 @@ subtest 'quantization shrink respects the target floor' => sub {
   ok(!exists $desired2->{'10|20|water'},
      'a shrink that would strand the target is not planned');
   is(scalar keys %$desired2, 0, 'the legacy chain is left alone');
+};
+
+subtest 'slot pressure re-routes through intermediates' => sub {
+  plan tests => 7;
+  # One water source with a single chain slot and three dry colonies
+  # (two with Trade Ministries, one without).  The equalized plan
+  # wants three direct chains (700/h each); the slot fitting moves
+  # two of them through the nearest colony, collinear with the
+  # source, so the daisy premium is zero and the source ends up
+  # shipping one fat 2100/h leg that the intermediate forwards.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(
+    world => {
+      planets => { 10 => 'Source', 20 => 'Relay', 30 => 'ColonyC', 40 => 'FarOut' },
+      buildings => {
+        10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        30 => { 301 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        40 => {},
+      },
+      status => {
+        10 => { water_hour => 3000, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 0, y => 0 },
+        20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 100, y => 0 },
+        30 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 200, y => 0 },
+        40 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 500, y => 0 },
+      },
+      chains => { 10 => [] },
+      max_chains => { 10 => 1 },
+    },
+    args => { update => 30 },
+  );
+
+  is_deeply([sort keys %$desired],
+            ['10|20|water', '20|30|water', '20|40|water'],
+            'the over-slot source keeps one leg; the relay forwards two');
+  is($desired->{'10|20|water'}{rate}, 2100, 'the source leg carries all three shares');
+  is($desired->{'20|30|water'}{rate}, 700, 'forwarding pair to colony C');
+  is($desired->{'20|40|water'}{rate}, 700, 'forwarding pair to the far colony');
+  is(scalar $client->calls_for('create_supply_chain'), 3, 'three creates, no updates');
+  is(scalar $client->calls_for('update_supply_chain'), 0, 'nothing to update in place');
+  ok(!$out->find(qr/slot pressure/), 'no truncation needed');
+};
+
+subtest 'a re-routed existing chain becomes a delete action' => sub {
+  plan tests => 7;
+  # The source holds two legacy water chains (one to the relay, one
+  # to a colony) and has a single slot.  The equalized plan grows
+  # all three legs; slot fitting moves two of them through the
+  # relay.  The moved pair to the colony carries an existing chain,
+  # so it becomes a rate-0 desired entry - a delete action - and
+  # the forwarding pair takes over the flow.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(
+    world => {
+      planets => { 10 => 'Source', 20 => 'Relay', 30 => 'ColonyC', 40 => 'FarOut' },
+      buildings => {
+        10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        30 => { 301 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        40 => {},
+      },
+      status => {
+        10 => { water_hour => 2100, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 0, y => 0 },
+        20 => { water_hour => 400, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 100, y => 0 },
+        30 => { water_hour => 500, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 200, y => 0 },
+        40 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 500, y => 0 },
+      },
+      chains => {
+        10 => [
+          { id => 4242, body => { id => 20 }, resource_type => 'water',
+            resource_hour => 400, percent_transferred => 100, stalled => 0 },
+          { id => 4243, body => { id => 30 }, resource_type => 'water',
+            resource_hour => 500, percent_transferred => 100, stalled => 0 },
+        ],
+      },
+      max_chains => { 10 => 1 },
+    },
+    args => { update => 30 },
+  );
+
+  is($desired->{'10|20|water'}{rate}, 2100, 'source leg grows to the full share');
+  is($desired->{'10|30|water'}{rate}, 0, 'the moved pair becomes a delete');
+  is_deeply([sort grep { $desired->{$_}{rate} > 0 } keys %$desired],
+            ['10|20|water', '20|30|water', '20|40|water'],
+            'live chains: one source leg plus two forwarding legs');
+
+  is(scalar $client->calls_for('update_supply_chain'), 1, 'the legacy relay chain grows');
+  my ($upd) = $client->calls_for('update_supply_chain');
+  is_deeply([@$upd[1..4]], [10, 4242, 'water', 2100], 'relay leg conformed in place');
+  is(scalar $client->calls_for('create_supply_chain'), 2, 'two forwarding creates');
+  my ($del) = $client->calls_for('delete_supply_chain');
+  is_deeply([@$del[1..2]], [10, 4243], 'the moved legacy chain is deleted');
+};
+
+subtest 'no feasible re-route truncates with a warning' => sub {
+  plan tests => 4;
+  # Both potential intermediates bleed water through their own
+  # legacy chains faster than the plan can feed them (their entries
+  # stay negative), so no re-route is feasible and the source keeps
+  # only its largest-rate pair; the dropped plan entry warns.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(
+    world => {
+      planets => { 10 => 'Source', 20 => 'Leaky', 30 => 'Weepy', 40 => 'Dump' },
+      buildings => {
+        10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        30 => { 301 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+        40 => {},
+      },
+      status => {
+        10 => { water_hour => 2000, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 0, y => 0 },
+        20 => { water_hour => -3000, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 100, y => 0 },
+        30 => { water_hour => -500, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 200, y => 0 },
+        40 => { water_hour => 3500, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {}, x => 500, y => 0 },
+      },
+      chains => {
+        10 => [],
+        20 => [
+          { id => 5101, body => { id => 40 }, resource_type => 'water',
+            resource_hour => 3000, percent_transferred => 100, stalled => 0 },
+        ],
+        30 => [
+          { id => 5102, body => { id => 40 }, resource_type => 'water',
+            resource_hour => 500, percent_transferred => 100, stalled => 0 },
+        ],
+      },
+      max_chains => 1,
+    },
+  );
+
+  is_deeply([sort keys %$desired], ['10|20|water'],
+            'only the largest-rate pair survives the truncation');
+  is($desired->{'10|20|water'}{rate}, 1700, 'the kept pair keeps its full rate');
+  ok($out->find(qr/^slot pressure on Source: dropping planned water -> Weepy at 200\/h this run$/),
+     'the dropped plan entry warns visibly');
+  ok(!$out->find(qr/re-routed/), 'no re-route was applied');
 };
 
 subtest 'mutation pass conforms chains' => sub {
