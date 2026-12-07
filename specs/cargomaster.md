@@ -14,8 +14,10 @@ exists in `Client.pm` and is kept there.
   side by side. Water, energy, and waste are single-type categories
   and appear only as the category line.
 - **Empire balancing**: the same computation feeds a desired set -
-  one fire-and-forget chain per resource type, from the
-  largest-surplus body to the largest-deficit body.
+  per resource type, chains from every surplus body to every deficit
+  body, sized to equalize all colonies' net columns at one common
+  level (straight-line chains; see the mutation pass for slot
+  handling).
 - **Mutation on request only**: chains change only with an explicit
   `--update N` (up to N chains, the desired-rate-furthest-from-current
   first). Without it the run is report-only, and no chain is ever
@@ -88,36 +90,52 @@ exists in `Client.pm` and is kept there.
   - Water/energy/waste: native = `*_hour` + outgoing - incoming
     chain effects; chains = net = `*_hour`.
 - **Balancing feeds an in-memory desired set**: each run computes the
-  generation model above per body, then adds a desired chain
-  (purpose `balance`) from the largest-surplus body to the
-  largest-deficit body per resource type, ranked by the
-  **net** column (post-chain, post-consumption), skipping targets
-  above 90% of that category's storage.
-- **Rates are multiples of 100/h**: the raw spread `int(delta / 2)`
-  rounds **down** to a multiple of 100. A spread that rounds to zero
-  (delta < 200/h) produces **no chain at all** - sub-100/h imbalances
-  are noise, not work. The quanta also obsolete the classic
-  minimum-change guard: **no percent-change filter exists**, because
-  every nonzero candidate distance is already at least 100/h (never
-  trivial), and a desired rate recomputed at the same multiple is
-  exactly zero distance (never a candidate).
-- **Never drive a planet's net negative**: a desired rate is capped
-  so the source's post-chain balance stays non-negative (**w/chains**)
-  and, for food/ore, so the category's positive post-chain pool
-  still covers local consumption (**net** stays non-negative).  All
-  reckoned on raw (full-rate, percent-ignored) flows so the guard
-  holds even once duty ships fully staff every chain:
-  1. per type, `rate <= raw_chains_t + current` - today's cap;
-  2. for food/ore, with consumption drawn post-chain
-     proportionally (a single type goes negative only when the
-     whole pool fails to cover `C`), the pool after conforming the
-     chain must still cover `C`:
-     `rate <= raw_chains_t + current - (C - P + max(0, raw_chains_t))`
-     when the bracket is positive; a rate of 0 that still cannot
-     cover `C` means no chain at all (deficit source).
-  Caps round down to a multiple of 100; a cap flooring below
-  100/h produces no chain. The guard applies to every rate the
-  mutation pass sets.
+  generation model above per body, then per resource type equalizes
+  the balancing-eligible bodies' **net** columns (post-chain,
+  post-consumption) toward one common level: the level at which the
+  total net above it among shippable bodies equals the total net
+  below it among receivable ones, floored at zero.  Every shippable
+  body above the level ships its excess (its **quota**), every
+  receivable body below it receives its shortfall - straight-line
+  chains only, one per (source, target, type) pair, chosen greedily
+  (most-negative target first, the largest allowance carrying the
+  load).  When the quotas cannot cover the total shortfall, every
+  shortfall is scaled by the same fraction (**proportional fill** -
+  all deficits converge on the common level together).  Bodies above
+  90% of a category's storage never receive but may still ship; a
+  Trade Ministry is required to ship, never to receive.
+- **Rates are multiples of 100/h**: every planned pair rate is the
+  pair's current rate plus its allocated increment, rounded **down**
+  to a multiple of 100 - a rate that rounds below 100 (or lands on
+  the current rate) produces **no chain at all** - sub-100/h
+  imbalances are noise, not work. The quanta also obsolete the
+  classic minimum-change guard: **no percent-change filter exists**,
+  because every nonzero candidate distance is already at least
+  100/h (never trivial), and a desired rate recomputed at the same
+  multiple is exactly zero distance (never a candidate).
+- **Never drive a planet's net negative**: by construction the plan
+  only moves a body's net toward the common level and the level is
+  floored at zero, so a source's post-plan net lands at or above the
+  level and a target's only rises.  Belt-and-braces caps on every
+  planned pair, all reckoned on raw (full-rate, percent-ignored)
+  flows so the guard holds even once duty ships fully staff every
+  chain:
+  1. a source's total planned outflow adjustment per type never
+     exceeds the type's raw entry (`rate <= raw_net_t + current`,
+     summed over every planned pair of the type on that source);
+  2. for food/ore, the **category headroom budget** - the positive
+     raw pool minus derived consumption, shared across every type
+     of the category on that source - bounds the total pool
+     decrease (`sum of positive per-type adjustments <= P - C`),
+     so several food types shipping together cannot jointly overdraw
+     the pool the way independent per-type brackets could.  A body
+     whose pool already fails to cover its own consumption ships
+     nothing in that category (deficit source).
+  Rates are multiples of 100/h; a quantization landing below a
+  legacy chain's odd rate is a shrink, planned only when the target
+  stays non-negative without the difference (**target floor**,
+  `removal_is_safe` on the scan model) - otherwise the pair is left
+  alone.  The guard applies to every rate the mutation pass sets.
 - **Mutation pass** (only when `--update N` is passed; a plain run is
   report-only): fetch each source's cached `view_supply_chains`
   (which carries `max_supply_chains` = Trade Ministry effective level
@@ -342,11 +360,20 @@ server.)
   best victim - same resource first, then the highest transfer rate -
   among existing chains not in the Desired List; if every slot is
   desired, the extra action is silently dropped this run.
-- Balance flow targeting: exactly one desired chain per resource type
-  (largest-surplus -> largest-deficit) per run; targets above 90% of
-  a category's storage are never balance targets; a spread below the
-  100/h rounding floor adds nothing (the imbalance waits until it
-  grows).
+- Balance flow targeting: per resource type every shippable body
+  above the common level sources chains and every receivable body
+  below it receives one, sized toward the level; targets above 90% of
+  a category's storage are never balance targets (they may still
+  source); a spread below the 100/h rounding floor adds nothing (the
+  imbalance waits until it grows); capped supply distributes
+  proportionally across the shortfalls.
+- Chains the plan no longer mentions are left alone (rates and all)
+  unless picked as replacement candidates; the equalization
+  compensates around them because the nets it levels already include
+  their flows.  A body whose deficit comes from its own legacy
+  out-chains is still a target - its accumulation is genuinely slow -
+  so the plan may feed a body that is simultaneously draining itself;
+  delete or exclude such chains to stop the subsidy.
 - An excluded body disappears entirely (abandonment completes): the
   name resolves to nothing, warns, and is ignored; no balance chain
   references it, and a lingering existing chain to it can only be

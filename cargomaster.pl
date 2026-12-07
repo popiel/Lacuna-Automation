@@ -551,73 +551,249 @@ sub format_chain_lines {
   } @sorted;
 }
 
+# ---------------------------------------------------------------------------
+# Desired-set planning.  Per resource type the plan equalizes the
+# balancing-eligible bodies' net columns toward one common level
+# (floored at zero): every shippable body above the level ships its
+# excess (its quota), every receivable body below it receives its
+# shortfall - straight-line chains only, one per source/target/type
+# pair.  Capped supply is shared proportionally so all deficits
+# converge on the common level together, and every rate is a
+# multiple of 100/h (sub-quanta spreads are noise, not work).
+#
+# Guards are reckoned on raw (full-rate, percent-ignored) flows per
+# specs/cargomaster_math_fix.md.  The plan only moves a body's net
+# toward the level and the level never drops below zero, so no
+# planned chain can push a source below zero; belt-and-braces, each
+# source's total planned outflow adjustment per type never exceeds
+# the type's raw entry, and for food/ore the category headroom
+# budget (positive raw pool minus derived consumption, shared
+# across every type of the category on that source) bounds the total
+# pool decrease - several food types shipping together cannot jointly
+# overdraw the pool the way independent per-type brackets could.
+# ---------------------------------------------------------------------------
+
 sub build_desired {
   my $self = shift;
   my %desired;
   my @ids = grep { !$self->{excluded}{$_} } keys %{ $self->{body} };
   return \%desired unless @ids >= 2;
-  for my $type (sort keys %{ $self->{type_category} }) {
-    my $cat = $self->{type_category}{$type};
-    next unless defined $cat;
-    my ($source) = sort {
-      (($self->{body}{$b}{net}{$type} || 0) <=> ($self->{body}{$a}{net}{$type} || 0))
-        || $a <=> $b
-    } grep { $self->{body}{$_}{trade_id} } @ids;
-    next unless defined $source;
-    my ($target) = sort {
-      (($self->{body}{$a}{net}{$type} || 0) <=> ($self->{body}{$b}{net}{$type} || 0))
-        || $a <=> $b
-    } grep { $_ != $source } @ids;
-    next unless defined $target;
-    my $snet = $self->{body}{$source}{net}{$type} || 0;
-    my $tnet = $self->{body}{$target}{net}{$type} || 0;
-    next unless $snet > 0 && $snet > $tnet;
-    my $delta = $snet - $tnet;
-    my $rate = 100 * int($delta / 200);
-    next unless $rate >= 100;
-    my $tst = $self->{body}{$target}{status};
-    if ($tst && (($tst->{"${cat}_stored"} || 0) > 0.9 * ($tst->{"${cat}_capacity"} || 0))) {
-      $self->{out}->emit_debug($self->{body}{$target}{name}
-                               . " above 90% ${cat} storage; skipping $type");
-      next;
-    }
-    my $current = 0;
-    my $view = $self->{views}{$source};
-    if ($view) {
-      my ($chain) = $self->find_chain_in_view($view, $target, $type);
-      $current = ($chain && $chain->{resource_hour}) || 0;
-    }
-    # Never-negative guard on raw (pre-cap) flows: the rate may
-    # consume the source's post-chain balance (cond 1) and, for
-    # food/ore, must leave the category's positive pool covering
-    # local consumption (cond 2 - with consumption drawn
-    # proportionally, one type goes negative only when the pool
-    # cannot cover the total, so this one comparison suffices).
-    my $raw_e = ($self->{body}{$source}{raw_net}{$type} || 0) + $current;
-    my $allow = $raw_e;
-    if ($cat eq 'food' || $cat eq 'ore') {
-      my $cons  = $self->{body}{$source}{consumption}{$cat} || 0;
-      my $pool  = $self->{body}{$source}{raw_pool}{$cat} || 0;
-      my $entry = $self->{body}{$source}{raw_net}{$type} || 0;
-      my $bracket = $cons - $pool + ($entry > 0 ? $entry : 0);
-      if ($bracket > 0) {
-        $allow -= $bracket;
-        $self->{out}->emit_debug(sprintf(
-          "guard %s on %s: chains %d, cons %d, pool %d, allow %d",
-          $type, $self->{body}{$source}{name}, $raw_e, $cons, $pool, $allow));
-      }
-    }
-    my $cap = 100 * int($allow / 100);
-    $rate = min($rate, $cap);
-    next unless $rate >= 100;
-    $desired{"$source|$target|$type"} = {
-      source => $source, target => $target, resource => $type, rate => $rate,
-    };
-    $self->{out}->emit_debug(sprintf("desired %s: %s -> %s at %d/h (delta %.0f)",
-      $type, $self->{body}{$source}{name}, $self->{body}{$target}{name},
-      $rate, $delta));
-  }
+  $self->init_plan_state(\@ids);
+  $self->plan_type(\%desired, $_, \@ids)
+    for sort keys %{ $self->{type_category} };
   return \%desired;
+}
+
+# Per-run planning bookkeeping: the incremental effect of every
+# planned pair on each body's raw flows (adj_out/adj_in per type),
+# and the per-category pool headroom a source may still ship against.
+# Negative headroom means the body's own pool cannot cover its
+# consumption, so it ships nothing in that category (deficit source).
+sub init_plan_state {
+  my ($self, $ids) = @_;
+  my ($budget, $no_source) = ({}, {});
+  for my $id (@$ids) {
+    my $data = $self->{body}{$id};
+    for my $cat (qw(food ore)) {
+      my $head = ($data->{raw_pool}{$cat} || 0) - ($data->{consumption}{$cat} || 0);
+      $budget->{$id}{$cat} = $head;
+      $no_source->{$id}{$cat} = 1 if $head < 0;
+    }
+  }
+  $self->{plan} = {
+    ids       => $ids,
+    adj_out   => {},   # per body, per type: planned outflow change
+    adj_in    => {},   # per body, per type: planned inflow change
+    budget    => $budget,
+    no_source => $no_source,
+    current   => {},   # pair key -> scan-time chain rate (0 for stalled)
+  };
+  return;
+}
+
+# The scan-time rate a (source, target, type) pair currently moves.
+# Stalled chains move nothing - the scan model already excludes
+# them - so they count as no current flow; the mutation pass still
+# finds and updates the underlying chain itself.
+sub pair_current {
+  my ($self, $source, $target, $type) = @_;
+  my $key = "$source|$target|$type";
+  my $cache = $self->{plan}{current};
+  return $cache->{$key} if exists $cache->{$key};
+  my $current = 0;
+  my $view = $self->{views}{$source};
+  if ($view) {
+    my ($chain) = $self->find_chain_in_view($view, $target, $type);
+    if ($chain && !$chain->{stalled}) {
+      $current = $chain->{resource_hour} || 0;
+    }
+  }
+  return $cache->{$key} = $current;
+}
+
+# The common net level every participant converges on: the total net
+# above the level among shippable bodies equals the total net below
+# it among receivable ones.  f(level) = supply - demand is
+# continuous, piecewise linear and non-increasing, and f(0) >= 0
+# always, so the root is 0 itself or lies between the bodies' nets
+# (the breakpoints).  The level never drops below zero: a category in
+# overall deficit tops its targets up part way rather than dragging
+# anyone toward a negative end state.
+sub equalization_level {
+  my ($self, $net, $src_ok, $tgt_ok, $ids) = @_;
+  my $f = sub {
+    my ($level) = @_;
+    my ($supply, $demand) = (0, 0);
+    for my $id (@$ids) {
+      my $n = $net->{$id} || 0;
+      $supply += $n - $level if $src_ok->{$id} && $n > $level;
+      $demand += $level - $n if $tgt_ok->{$id} && $n < $level;
+    }
+    return $supply - $demand;
+  };
+  my $f0 = $f->(0);
+  return 0 if $f0 <= 0;
+  my @breaks = sort { $a <=> $b } grep { $_ > 0 } map { $net->{$_} || 0 } @$ids;
+  my ($px, $pf) = (0, $f0);
+  for my $x (@breaks) {
+    next if $x == $px;
+    my $fx = $f->($x);
+    if ($fx <= 0) {
+      my $slope = ($fx - $pf) / ($x - $px);
+      return $slope < 0 ? $px - $pf / $slope : $x;
+    }
+    ($px, $pf) = ($x, $fx);
+  }
+  return $breaks[-1];
+}
+
+# One resource type's slice of the desired set: the level, the
+# per-source allowances, and the greedy source-to-target walk
+# (most-negative target first, the largest allowance carrying the
+# load), one chain per (source, target, type) pair.
+sub plan_type {
+  my ($self, $desired, $type, $ids) = @_;
+  my $cat = $self->{type_category}{$type};
+  return unless defined $cat;
+  my $plan = $self->{plan};
+  my (%net, %src_ok, %tgt_ok);
+  for my $id (@$ids) {
+    my $data = $self->{body}{$id};
+    my $tst = $data->{status};
+    # Bodies above 90% of the category's storage never receive (they
+    # may still ship); a Trade Ministry is required to ship, never
+    # to receive.
+    my $full = $tst && (($tst->{"${cat}_stored"} || 0) > 0.9 * ($tst->{"${cat}_capacity"} || 0));
+    $net{$id} = $data->{net}{$type} || 0;
+    $tgt_ok{$id} = $full ? 0 : 1;
+    $src_ok{$id} = ($data->{trade_id}
+                    && !(($cat eq 'food' || $cat eq 'ore')
+                         && $plan->{no_source}{$id}{$cat})) ? 1 : 0;
+  }
+  my $level = $self->equalization_level(\%net, \%src_ok, \%tgt_ok, $ids);
+  my @sources = sort { $net{$b} <=> $net{$a} || $a <=> $b }
+                grep { $src_ok{$_} && $net{$_} > $level } @$ids;
+  my @targets = sort { $net{$a} <=> $net{$b} || $a <=> $b }
+                grep { $tgt_ok{$_} && $net{$_} < $level } @$ids;
+  return unless @sources && @targets;
+
+  # A source's allowance: its equalization quota, its raw per-type
+  # entry, and (food/ore) the category headroom remaining after
+  # every earlier type of the category shipped.
+  my %allow;
+  for my $s (@sources) {
+    my $a = $net{$s} - $level;
+    my $entry = $self->{body}{$s}{raw_net}{$type} || 0;
+    $a = $entry if $a > $entry;
+    if ($cat eq 'food' || $cat eq 'ore') {
+      my $budget = $plan->{budget}{$s}{$cat} || 0;
+      $a = $budget if $a > $budget;
+    }
+    $allow{$s} = $a > 0 ? $a : 0;
+  }
+  my $total_allow = sum(values %allow) || 0;
+  return unless $total_allow > 0;
+
+  # Proportional fill: when the allowances cannot cover the whole
+  # shortfall, every shortfall is scaled by the same fraction.
+  my $total_demand = sum(map { $level - $net{$_} } @targets) || 0;
+  my $scale = ($total_allow < $total_demand)
+            ? $total_allow / $total_demand : 1;
+
+  my $si = 0;
+  my %attempted;
+  for my $tgt (@targets) {
+    my $need = ($level - $net{$tgt}) * $scale;
+    next unless $need > 0;
+    for (my $i = $si; $need > 0 && $i < @sources; $i++) {
+      my $src = $sources[$i];
+      next if $attempted{"$src|$tgt"}++;
+      my $rem = $allow{$src};
+      next unless $rem > 0;
+      my $inc = $rem < $need ? $rem : $need;
+      my $current = $self->pair_current($src, $tgt, $type);
+      my $rate = 100 * int(($current + $inc) / 100);
+      next if $rate < 100 || $rate == $current;
+      my $delta = $rate - $current;
+      if ($delta < 0) {
+        # Quantization landed below a legacy chain's odd rate: a
+        # shrink, kept only when the target stays non-negative
+        # without the difference (the target floor).
+        next unless $self->removal_is_safe($tgt, $type, -$delta, 0);
+      }
+      $desired->{"$src|$tgt|$type"} = {
+        source => $src, target => $tgt, resource => $type, rate => $rate,
+      };
+      $allow{$src} -= $delta;
+      $need -= $delta;
+      $plan->{adj_out}{$src}{$type} += $delta;
+      $plan->{adj_in}{$tgt}{$type} += $delta;
+      if (($cat eq 'food' || $cat eq 'ore') && $delta > 0) {
+        $plan->{budget}{$src}{$cat} -= $delta;
+      }
+      $self->{out}->emit_debug(sprintf(
+        "desired %s: %s -> %s at %d/h (level %.0f, inc %.0f)",
+        $type, $self->{body}{$src}{name}, $self->{body}{$tgt}{name},
+        $rate, $level, $inc));
+    }
+    $si++ while $si < @sources && $allow{$sources[$si]} <= 0;
+  }
+  return;
+}
+
+# Would removing `amount`/h of `type` inflow leave a body
+# non-negative, on raw (full-rate) flows?  Water/energy/waste: the
+# summary net must stay >= 0.  Food/ore: the category summary stays
+# >= 0 and the positive post-removal pool still covers the body's
+# derived consumption (with the tick's proportional draw, a single
+# type goes negative only when the whole pool fails to cover C).
+# `$adj` first shifts the body's flows by planned same-pass changes.
+# A body with no scan data is protected: unverifiable means
+# unvictimizable.
+sub removal_is_safe {
+  my ($self, $body_id, $type, $amount, $adj) = @_;
+  return 1 unless ($amount || 0) > 0;
+  $adj ||= 0;
+  my $data = $self->{body}{$body_id} or return 0;
+  my $status = $data->{status} or return 0;
+  my $cat = $self->{type_category}{$type};
+  unless (defined $cat) {
+    $cat = ($type =~ /^(?:water|energy|waste)\z/) ? $type
+         : ($FOOD_TYPES{$type} ? 'food' : 'ore');
+  }
+  if (($cat || '') =~ /^(?:water|energy|waste)\z/) {
+    my $net = ($status->{"${cat}_hour"} || 0) + $adj;
+    return $net - $amount >= 0 ? 1 : 0;
+  }
+  my $summary = ($status->{"${cat}_hour"} || 0) + $adj;
+  return 0 if $summary - $amount < 0;
+  my $cons  = $data->{consumption}{$cat} || 0;
+  my $entry = ($data->{raw_net}{$type} || 0) + $adj;
+  my $pool  = $data->{raw_pool}{$cat} || 0;
+  my $entry_after = $entry - $amount;
+  my $pool_after = $pool - ($entry > 0 ? $entry : 0)
+                 + ($entry_after > 0 ? $entry_after : 0);
+  return $pool_after >= $cons ? 1 : 0;
 }
 
 sub mutation_pass {

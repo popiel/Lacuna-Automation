@@ -731,12 +731,15 @@ subtest 'desired set quantizes, guards, and skips' => sub {
 };
 
 subtest 'guard reserves consumption before chains' => sub {
-  plan tests => 3;
+  plan tests => 4;
   # Overlook mines 1000/h gold and imports 500/h from Third, but
-  # digests eat 200/h (ore_hour 1300), leaving 1300/h net of
-  # consumption.  Secret is 1500/h in deficit.  The raw spread
-  # (1300 - -1500)/200 would allow 1400/h; the coverage condition
-  # caps the chain at what production has left after consumption.
+  # digests eat 200/h (ore_hour 1300), leaving 1300/h net of the
+  # consumption.  Secret is 1500/h and Third 600/h in deficit (Third
+  # overships gold through legacy chains it cannot cover).  The
+  # equalization level floors at zero, so the quota is the full net
+  # 1300 - the consumption is reserved before anything ships - and
+  # the capped supply splits proportionally over both shortfalls
+  # (928.57 and 371.43), quantized per pair to 900 and 300.
   my ($cm, $out, $client, $state, $desired) = cargomaster_under(world => {
     planets => { 10 => 'Overlook', 20 => 'Secret', 30 => 'Third' },
     buildings => {
@@ -769,9 +772,11 @@ subtest 'guard reserves consumption before chains' => sub {
     },
   });
 
-  is($desired->{'10|20|gold'}{rate}, 1300,
-     'coverage caps the rate at production minus consumption');
-  is(scalar keys %$desired, 1, 'no other chains desired');
+  is($desired->{'10|20|gold'}{rate}, 900,
+     'proportional share of the post-consumption quota, quantized');
+  is($desired->{'10|30|gold'}{rate}, 300,
+     'the second deficit shares the capped supply');
+  is(scalar keys %$desired, 2, 'no other chains desired');
 
   # With consumption eating 1450/h of the 1500/h pool (ore_hour 50),
   # the coverage allowance floors below the 100/h quanta: no chain.
@@ -809,6 +814,122 @@ subtest 'guard reserves consumption before chains' => sub {
 
   ok(!exists $desired2->{'10|20|gold'},
      'a source that cannot cover its own consumption ships nothing');
+};
+
+subtest 'equalization spreads chains across deficits' => sub {
+  plan tests => 4;
+  # One surplus body and two colonies with no water production at
+  # all: the level lands at one third of the surplus, so the source
+  # ships one straight-line chain to each deficit body instead of
+  # daisy-chaining through the first target it feeds.  Neither
+  # target needs a Trade Ministry to receive.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(world => {
+    planets => { 10 => 'Source', 20 => 'ColonyB', 30 => 'ColonyC' },
+    buildings => {
+      10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      20 => {},
+      30 => {},
+    },
+    status => {
+      10 => { water_hour => 3000, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+      20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+      30 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => { 10 => [] },
+  });
+
+  is_deeply([sort keys %$desired], ['10|20|water', '10|30|water'],
+            'one straight-line chain per deficit body');
+  is($desired->{'10|20|water'}{rate}, 1000, 'colony B raised to the level');
+  is($desired->{'10|30|water'}{rate}, 1000, 'colony C raised to the level');
+  is(scalar $client->calls_for('create_supply_chain'), 0,
+     'planning alone makes no RPCs');
+};
+
+subtest 'capped supply distributes proportionally' => sub {
+  plan tests => 3;
+  # The source can spare only its 400/h net against two equal 600/h
+  # shortfalls: the level floors at zero, the quota is 400, and the
+  # shortfall scale 1/3 leaves each target a 200/h chain - both
+  # deficits converge together rather than one filling first.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(world => {
+    planets => { 10 => 'Source', 20 => 'DryB', 30 => 'DryC' },
+    buildings => {
+      10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+    },
+    status => {
+      10 => { water_hour => 400, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+      20 => { water_hour => -600, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+      30 => { water_hour => -600, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => { 10 => [] },
+  });
+
+  is($desired->{'10|20|water'}{rate}, 200, 'first deficit gets its third');
+  is($desired->{'10|30|water'}{rate}, 200, 'second deficit gets its third');
+  is(scalar keys %$desired, 2, 'no other chains desired');
+};
+
+subtest 'quantization shrink respects the target floor' => sub {
+  plan tests => 4;
+  # A legacy chain at an odd 150/h and a tiny 25/h spread: the
+  # proposed rate (175) quantizes down to 100 - a 50/h shrink off
+  # the legacy rate.  With the target holding a 55/h net the shrink
+  # is safe (5/h remains) and the pair is planned; with only a 30/h
+  # net the floor rejects it and the chain is left alone.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(world => {
+    planets => { 10 => 'Overlook', 20 => 'Dependent' },
+    buildings => {
+      10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+    },
+    status => {
+      10 => { water_hour => 105, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+      20 => { water_hour => 55, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => {
+      10 => [
+        { id => 4242, body => { id => 20 }, resource_type => 'water',
+          resource_hour => 150, percent_transferred => 100, stalled => 0 },
+      ],
+    },
+  });
+
+  is($desired->{'10|20|water'}{rate}, 100,
+     'a safe shrink conforms the odd legacy rate down');
+  is(scalar keys %$desired, 1, 'only the water pair');
+
+  my ($cm2, $out2, $client2, $state2, $desired2) = cargomaster_under(world => {
+    planets => { 10 => 'Overlook', 20 => 'Dependent' },
+    buildings => {
+      10 => { 104 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+    },
+    status => {
+      10 => { water_hour => 105, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+      20 => { water_hour => 30, energy_hour => 0, waste_hour => 0,
+              food_hour => 0, ore_hour => 0, ore => {} },
+    },
+    chains => {
+      10 => [
+        { id => 4242, body => { id => 20 }, resource_type => 'water',
+          resource_hour => 150, percent_transferred => 100, stalled => 0 },
+      ],
+    },
+  });
+
+  ok(!exists $desired2->{'10|20|water'},
+     'a shrink that would strand the target is not planned');
+  is(scalar keys %$desired2, 0, 'the legacy chain is left alone');
 };
 
 subtest 'mutation pass conforms chains' => sub {
@@ -901,8 +1022,9 @@ subtest '--update N caps the action list, furthest first' => sub {
 
 subtest 'slot cap replaces a victim in place' => sub {
   plan tests => 5;
-  # Source 10 is at its slot cap (max 1) holding a bauxite chain to 20
-  # (not desired).  The desired water chain (distance 400) takes the slot
+  # Source 10 is at its slot cap (max 1) holding an energy chain to
+  # 20 (not desired - both bodies' energy nets sit at the common
+  # level).  The desired water chain (distance 400) takes the slot
   # by updating the victim in place - same target.
   my ($cm, $out, $client, $state) = cargomaster_under(
     world => {
@@ -916,15 +1038,15 @@ subtest 'slot cap replaces a victim in place' => sub {
       },
       stats => { 103 => { building => { ore_hour => 300 } } },
       status => {
-        10 => { water_hour => 400, energy_hour => 0, waste_hour => 0,
+        10 => { water_hour => 400, energy_hour => 200, waste_hour => 0,
                 food_hour => 0, ore_hour => 300,
                 ore => { gold => 1000, bauxite => 1000 } },
-        20 => { water_hour => -600, energy_hour => 0, waste_hour => 0,
+        20 => { water_hour => -600, energy_hour => 200, waste_hour => 0,
                 food_hour => 0, ore_hour => 0, ore => { gold => 500, bauxite => 500 } },
       },
       chains => {
         10 => [
-          { id => 4242, body => { id => 20 }, resource_type => 'bauxite',
+          { id => 4242, body => { id => 20 }, resource_type => 'energy',
             resource_hour => 50, percent_transferred => 100, stalled => 0 },
         ],
       },
@@ -946,9 +1068,11 @@ subtest 'slot cap replaces a victim in place' => sub {
 
 subtest 'slot cap deletes and recreates across targets' => sub {
   plan tests => 6;
-  # Source 10 at cap (max 1) with a gold chain to 30 (30 has no Trade
-  # Ministry but is still a valid legacy chain target).  Desired water to
-  # 20 (distance 400) has a different target: delete + create.
+  # Source 10 at cap (max 1) with an energy chain to 30 (30 has no
+  # Trade Ministry but is still a valid legacy chain target; its
+  # energy net sits at the common level, so the chain is not
+  # desired).  Desired water to 20 (distance 400) has a different
+  # target: delete + create.
   my ($cm, $out, $client, $state) = cargomaster_under(
     world => {
       planets => { 10 => 'Overlook', 20 => 'Secret', 30 => 'Third' },
@@ -962,16 +1086,16 @@ subtest 'slot cap deletes and recreates across targets' => sub {
       },
       stats => { 103 => { building => { ore_hour => 300 } } },
       status => {
-        10 => { water_hour => 400, energy_hour => 0, waste_hour => 0,
+        10 => { water_hour => 400, energy_hour => 200, waste_hour => 0,
                 food_hour => 0, ore_hour => 300, ore => { gold => 1000 } },
-        20 => { water_hour => -600, energy_hour => 0, waste_hour => 0,
+        20 => { water_hour => -600, energy_hour => 200, waste_hour => 0,
                 food_hour => 0, ore_hour => 0, ore => { gold => 500 } },
-        30 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+        30 => { water_hour => 0, energy_hour => 200, waste_hour => 0,
                 food_hour => 0, ore_hour => 0, ore => { gold => 100 } },
       },
       chains => {
         10 => [
-          { id => 4242, body => { id => 30 }, resource_type => 'gold',
+          { id => 4242, body => { id => 30 }, resource_type => 'energy',
             resource_hour => 50, percent_transferred => 100, stalled => 0 },
         ],
       },
