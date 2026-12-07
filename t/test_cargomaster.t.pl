@@ -1087,6 +1087,236 @@ subtest 'no feasible re-route truncates with a warning' => sub {
   ok(!$out->find(qr/re-routed/), 'no re-route was applied');
 };
 
+subtest 'victim replacement skips unsafe victims' => sub {
+  plan tests => 7;
+  # The source is at its slot cap holding two legacy chains: water
+  # to a colony that lives on it (its water net would go negative
+  # without the inflow) and a fat energy chain to a colony with
+  # plenty.  The same-resource/highest-rate preference ranks the
+  # water chain first, but the safety guard rejects it and the
+  # energy chain takes the fall instead.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(
+    world => {
+      planets => { 10 => 'Source', 20 => 'FullDepot', 30 => 'Steady',
+                   40 => 'Level' },
+      buildings => {
+        10 => {
+          103 => { name => 'Mine',           level => 3, url => '/mine' },
+          104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        },
+        20 => {},
+        30 => {
+          301 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+          303 => { name => 'Mine',           level => 3, url => '/mine' },
+        },
+        40 => { 401 => { name => 'Mine', level => 3, url => '/mine' } },
+      },
+      stats => {
+        103 => { building => { ore_hour => 1000 } },
+        303 => { building => { ore_hour => 500 } },
+        401 => { building => { ore_hour => 500 } },
+      },
+      status => {
+        10 => { water_hour => 0, energy_hour => 200, waste_hour => 0,
+                food_hour => 0, ore_hour => 1000, ore => { gold => 1000 } },
+        20 => { water_hour => 50, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {},
+                water_stored => 9500, water_capacity => 10000 },
+        30 => { water_hour => 0, energy_hour => 100, waste_hour => 0,
+                food_hour => 0, ore_hour => 500, ore => { gold => 500 } },
+        40 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 500, ore => { gold => 500 } },
+      },
+      chains => {
+        10 => [
+          { id => 4242, body => { id => 20 }, resource_type => 'water',
+            resource_hour => 150, percent_transferred => 100, stalled => 0 },
+          { id => 5101, body => { id => 30 }, resource_type => 'energy',
+            resource_hour => 50, percent_transferred => 100, stalled => 0 },
+        ],
+      },
+      max_chains => { 10 => 2 },
+    },
+    args => { update => 10 },
+  );
+
+  is_deeply([sort keys %$desired], ['10|20|gold'],
+            'one desired gold pair to the lone deficit body');
+  is($desired->{'10|20|gold'}{rate}, 500, 'the pair carries the full quota');
+  is(scalar $client->calls_for('delete_supply_chain'), 1,
+     'exactly one chain gives up its slot');
+  my ($del) = $client->calls_for('delete_supply_chain');
+  is_deeply([@$del[1..2]], [10, 5101],
+            'the safe energy chain is the victim, not the lifeline');
+  is(scalar $client->calls_for('create_supply_chain'), 1,
+     'the gold pair takes the freed slot');
+  my ($water) = grep { $_->{resource_type} eq 'water' } @{ $state->{chains}{10} };
+  is(($water && $water->{resource_hour}), 150,
+     'the lifeline water chain survives untouched');
+  ok(!$out->find(qr/no safe victim/), 'a safe victim existed');
+};
+
+subtest 'a stalled victim is exempt from the guard' => sub {
+  plan tests => 4;
+  # A stalled chain moves nothing - the server already excludes it
+  # from the target's flows - so replacing it can never strand the
+  # target, even one whose water balance is deeply negative.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(
+    world => {
+      planets => { 10 => 'Source', 20 => 'Dependent' },
+      buildings => {
+        10 => {
+          103 => { name => 'Mine',           level => 3, url => '/mine' },
+          104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        },
+        20 => { 201 => { name => 'Trade Ministry', level => 5, url => '/trade' } },
+      },
+      stats => { 103 => { building => { ore_hour => 300 } } },
+      status => {
+        10 => { water_hour => 550, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 300, ore => { gold => 1000 } },
+        20 => { water_hour => -100, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {},
+                water_stored => 9500, water_capacity => 10000 },
+      },
+      chains => {
+        10 => [
+          { id => 4242, body => { id => 20 }, resource_type => 'water',
+            resource_hour => 150, percent_transferred => 100, stalled => 1 },
+        ],
+      },
+      max_chains => 1,
+    },
+    args => { update => 5 },
+  );
+
+  is(scalar $client->calls_for('update_supply_chain'), 1,
+     'the stalled victim is re-purposed in place');
+  my ($upd) = $client->calls_for('update_supply_chain');
+  is_deeply([@$upd[1..4]], [10, 4242, 'gold', 100],
+            'stalled chain switches to the desired resource');
+  is(scalar $client->calls_for('create_supply_chain'), 0, 'no create needed');
+  is(scalar $client->calls_for('delete_supply_chain'), 0, 'no delete needed');
+};
+
+subtest 'unscanned victim targets are protected' => sub {
+  plan tests => 5;
+  # A --body run sees only two colonies; the source's legacy chain
+  # targets a third body that was never scanned.  No scan data means
+  # no verifiable safety, so the chain is not victimizable and the
+  # action warns and drops instead.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(
+    world => {
+      planets => { 10 => 'SourceA', 20 => 'ColonyB', 30 => 'Ghost' },
+      buildings => {
+        10 => {
+          103 => { name => 'Mine',           level => 3, url => '/mine' },
+          104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        },
+        20 => {},
+      },
+      stats => { 103 => { building => { ore_hour => 300 } } },
+      status => {
+        10 => { water_hour => 400, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 300, ore => { gold => 1000 } },
+        20 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {},
+                water_stored => 9500, water_capacity => 10000 },
+      },
+      chains => {
+        10 => [
+          { id => 4242, body => { id => 30 }, resource_type => 'water',
+            resource_hour => 150, percent_transferred => 100, stalled => 0 },
+        ],
+      },
+      max_chains => 1,
+    },
+    args => { update => 5, bodies => ['SourceA', 'ColonyB'] },
+  );
+
+  is_deeply([sort keys %$desired], ['10|20|gold'],
+            'the desired set plans the gold pair only');
+  is(scalar $client->calls_for('create_supply_chain'), 0, 'no create happens');
+  is(scalar $client->calls_for('update_supply_chain'), 0, 'no update happens');
+  is(scalar $client->calls_for('delete_supply_chain'), 0, 'the unverifiable chain is never deleted');
+  ok($out->find(qr/^no safe victim on SourceA for gold -> ColonyB: action skipped$/),
+     'the dropped action warns visibly');
+};
+
+subtest 'same-pass removals accumulate' => sub {
+  plan tests => 7;
+  # Two capped sources each want a gold pair and each holds a water
+  # chain feeding the same dependent colony (net 600 = -300 native
+  # plus 500 and 400 inflow).  Either chain alone can be spared
+  # (600 - 500 >= 0), so the first action takes the closer source's
+  # chain in a same-target resource switch; the guard then sees the
+  # accumulated 500/h removal and blocks the second source's action,
+  # which warns and drops rather than leaving the colony at -300.
+  my ($cm, $out, $client, $state, $desired) = cargomaster_under(
+    world => {
+      planets => { 10 => 'SourceA', 20 => 'SourceB', 30 => 'Dependent',
+                   40 => 'ColonyD' },
+      buildings => {
+        10 => {
+          103 => { name => 'Mine',           level => 3, url => '/mine' },
+          104 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        },
+        20 => {
+          203 => { name => 'Mine',           level => 3, url => '/mine' },
+          204 => { name => 'Trade Ministry', level => 5, url => '/trade' },
+        },
+        30 => {},
+        40 => {},
+      },
+      stats => {
+        103 => { building => { ore_hour => 300 } },
+        203 => { building => { ore_hour => 300 } },
+      },
+      status => {
+        10 => { water_hour => 1000, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 300, ore => { gold => 1000 } },
+        20 => { water_hour => 1000, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 300, ore => { gold => 1000 } },
+        30 => { water_hour => 600, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => {},
+                water_stored => 9500, water_capacity => 10000 },
+        40 => { water_hour => 0, energy_hour => 0, waste_hour => 0,
+                food_hour => 0, ore_hour => 0, ore => { gold => 500 },
+                water_stored => 9500, water_capacity => 10000 },
+      },
+      chains => {
+        10 => [
+          { id => 4242, body => { id => 30 }, resource_type => 'water',
+            resource_hour => 500, percent_transferred => 100, stalled => 0 },
+        ],
+        20 => [
+          { id => 5101, body => { id => 30 }, resource_type => 'water',
+            resource_hour => 400, percent_transferred => 100, stalled => 0 },
+        ],
+      },
+      max_chains => { 10 => 1, 20 => 1 },
+    },
+    args => { update => 30 },
+  );
+
+  is_deeply([sort keys %$desired], ['10|30|gold', '20|40|gold'],
+            'one gold pair per source');
+  is(scalar $client->calls_for('update_supply_chain'), 1,
+     'the first source switches its victim chain in place');
+  my ($upd) = $client->calls_for('update_supply_chain');
+  is_deeply([@$upd[1..4]], [10, 4242, 'gold', 100],
+            'the first water chain becomes the gold pair');
+  is(scalar $client->calls_for('create_supply_chain'), 0,
+     'the second source never gets its create');
+  is(scalar $client->calls_for('delete_supply_chain'), 0,
+     'no delete happened anywhere');
+  ok($out->find(qr/^no safe victim on SourceB for gold -> ColonyD: action skipped$/),
+     'the accumulated removal blocks and warns');
+  my ($water20) = grep { $_->{resource_type} eq 'water' } @{ $state->{chains}{20} };
+  is(($water20 && $water20->{resource_hour}), 400,
+     'the second lifeline survives');
+};
+
 subtest 'mutation pass conforms chains' => sub {
   plan tests => 9;
   # Existing water chain 10->20 at 100; water_hour 400 is net, so the

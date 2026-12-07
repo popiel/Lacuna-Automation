@@ -768,13 +768,18 @@ sub plan_type {
 # >= 0 and the positive post-removal pool still covers the body's
 # derived consumption (with the tick's proportional draw, a single
 # type goes negative only when the whole pool fails to cover C).
-# `$adj` first shifts the body's flows by planned same-pass changes.
+# `$adj_type`/`$adj_cat` first shift the type's entry / the
+# category's summary by planned changes; `$ctx` (type => amount)
+# drains both by removals already applied this pass, so two
+# same-pass victims can never jointly strand one target.
 # A body with no scan data is protected: unverifiable means
 # unvictimizable.
 sub removal_is_safe {
-  my ($self, $body_id, $type, $amount, $adj) = @_;
+  my ($self, $body_id, $type, $amount, $adj_type, $adj_cat, $ctx) = @_;
   return 1 unless ($amount || 0) > 0;
-  $adj ||= 0;
+  $adj_type ||= 0;
+  $adj_cat = $adj_type unless defined $adj_cat;
+  $ctx ||= {};
   my $data = $self->{body}{$body_id} or return 0;
   my $status = $data->{status} or return 0;
   my $cat = $self->{type_category}{$type};
@@ -782,19 +787,44 @@ sub removal_is_safe {
     $cat = ($type =~ /^(?:water|energy|waste)\z/) ? $type
          : ($FOOD_TYPES{$type} ? 'food' : 'ore');
   }
-  if (($cat || '') =~ /^(?:water|energy|waste)\z/) {
-    my $net = ($status->{"${cat}_hour"} || 0) + $adj;
+  return 0 unless defined $cat;
+  if ($cat =~ /^(?:water|energy|waste)\z/) {
+    my $net = ($status->{"${cat}_hour"} || 0) + $adj_cat - ($ctx->{$type} || 0);
     return $net - $amount >= 0 ? 1 : 0;
   }
-  my $summary = ($status->{"${cat}_hour"} || 0) + $adj;
+  my %types;
+  for my $u (keys %{ $data->{raw_net} }, keys %$ctx) {
+    $types{$u} = 1 if ($self->{type_category}{$u} || '') eq $cat;
+  }
+  my ($cat_removed, $pool) = (0, 0);
+  for my $u (keys %types) {
+    $cat_removed += $ctx->{$u} || 0;
+    my $entry = ($data->{raw_net}{$u} || 0);
+    $entry += $adj_type if $u eq $type;
+    $entry -= $ctx->{$u} || 0;
+    $entry -= $amount if $u eq $type;
+    $pool += $entry if $entry > 0;
+  }
+  my $summary = ($status->{"${cat}_hour"} || 0) + $adj_cat - $cat_removed;
   return 0 if $summary - $amount < 0;
-  my $cons  = $data->{consumption}{$cat} || 0;
-  my $entry = ($data->{raw_net}{$type} || 0) + $adj;
-  my $pool  = $data->{raw_pool}{$cat} || 0;
-  my $entry_after = $entry - $amount;
-  my $pool_after = $pool - ($entry > 0 ? $entry : 0)
-                 + ($entry_after > 0 ? $entry_after : 0);
-  return $pool_after >= $cons ? 1 : 0;
+  my $cons = $data->{consumption}{$cat} || 0;
+  return $pool >= $cons ? 1 : 0;
+}
+
+# A victim candidate's flow may be taken only when its target keeps a
+# non-negative net without it (removal_is_safe on the scan model,
+# raw rates, minus every removal already applied this pass).
+# Stalled chains are always safe - the server already excludes them
+# from the target's flows.  Unscanned targets are protected: no
+# data means no verifiable safety.
+sub victim_is_safe {
+  my ($self, $chain) = @_;
+  return 1 if $chain->{stalled};
+  my $target = $chain->{body}{id};
+  my $type = $chain->{resource_type} || '';
+  my $amount = $chain->{resource_hour} || 0;
+  return $self->removal_is_safe($target, $type, $amount, 0, 0,
+                                $self->{removals}{$target} || {});
 }
 
 # The body's post-plan raw entry for a type: the scan-time raw_net
@@ -1037,8 +1067,13 @@ sub mutation_pass {
          cmp join('|', $b->{source}, $b->{target}, $b->{resource})
   } @desired_list;
   splice(@actions, $limit) if @actions > $limit;
-  my %desired_keys
-    = map { ("$_->{source}|$_->{target}|$_->{resource}" => 1) } @desired_list;
+  # Every chain the plan wants - conforming, truncated, or deleted -
+  # is off the victim list: only chains the plan never mentions may
+  # be replaced.
+  my %desired_keys = map { $_ => 1 } keys %{ $desired || {} };
+  # Removals already applied this pass, per target and type, so two
+  # same-pass victims can never jointly strand one target.
+  $self->{removals} = {};
   for my $action (@actions) {
     $self->apply_action(\%desired_keys, $action);
   }
@@ -1073,17 +1108,31 @@ sub apply_action {
       || ($b->{resource_hour} || 0) <=> ($a->{resource_hour} || 0)
       || ($a->{id} || 0) <=> ($b->{id} || 0);
   } @pool;
-  return unless @pool;
-  my $victim = $pool[0];
-  if (($victim->{body}{id} || 0) == $action->{target}) {
-    return $self->apply_update($source, $victim, $action);
+  # Never strand a target: each candidate victim is checked against
+  # the scan model before its flow is taken away, the same-resource
+  # and highest-rate preference applying only among the safe ones.
+  for my $victim (@pool) {
+    next unless $self->victim_is_safe($victim);
+    if (($victim->{body}{id} || 0) == $action->{target}) {
+      # A same-target victim always switches resource - an exact
+      # match would have taken the update path above - and the old
+      # inflow's removal is guarded like any other.
+      return $self->apply_update($source, $victim, $action);
+    }
+    $self->apply_delete($source, $victim);
+    return $self->apply_create($source, $action);
   }
-  $self->apply_delete($source, $victim);
-  return $self->apply_create($source, $action);
+  $self->{out}->emit(sprintf(
+    "no safe victim on %s for %s -> %s: action skipped",
+    $self->{body}{$source}{name}, $action->{resource},
+    $self->{body}{$action->{target}}{name} || $action->{target}));
+  return;
 }
 
 sub apply_update {
   my ($self, $source, $chain, $action) = @_;
+  my $old_resource = $chain->{resource_type} || '';
+  my $old_rate = $chain->{resource_hour} || 0;
   my $result = eval {
     $self->{client}->update_supply_chain($source, $chain->{id},
                                          $action->{resource}, $action->{rate});
@@ -1095,6 +1144,12 @@ sub apply_update {
   die $@ if $@;
   return unless $result;
   $self->{views}{$source} = $result;
+  if ($old_resource ne ($action->{resource} || '')) {
+    # A resource switch takes the old inflow away from the target;
+    # the guard for later victims must see it.
+    $self->{removals}{ $chain->{body}{id} }{$old_resource} += $old_rate
+      unless $chain->{stalled};
+  }
   $self->{out}->emit(sprintf("updated chain %d to %s at %d/h on %s",
                              $chain->{id}, $action->{resource}, $action->{rate},
                              $self->{body}{$source}{name}));
@@ -1132,6 +1187,10 @@ sub apply_delete {
   die $@ if $@;
   return unless $result;
   $self->{views}{$source} = $result;
+  # The guard for later victims must see this flow go away.  A
+  # stalled chain was never flowing, so its removal changes nothing.
+  $self->{removals}{ $chain->{body}{id} }{ $chain->{resource_type} }
+    += $chain->{resource_hour} || 0 unless $chain->{stalled};
   $self->{out}->emit(sprintf("deleted chain %d on %s",
                              $chain->{id}, $self->{body}{$source}{name}));
   return;

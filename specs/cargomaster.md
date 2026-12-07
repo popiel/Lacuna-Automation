@@ -21,8 +21,9 @@ exists in `Client.pm` and is kept there.
   duty capacity first).
 - **Mutation on request only**: chains change only with an explicit
   `--update N` (up to N chains, the desired-rate-furthest-from-current
-  first). Without it the run is report-only, and no chain is ever
-  sized to push a planet's net production below zero.
+  first). Without it the run is report-only, and no mutation - a
+  rate, a create, or a victim replacement - ever pushes a planet's
+  net production below zero.
 - **Coarse rates**: every chain `resource_hour` the tool sets is a
   multiple of **100/h** - no fine-grained rates, so ordinary
   production drift never triggers trivial chain tweaking.
@@ -160,7 +161,10 @@ exists in `Client.pm` and is kept there.
   legacy chain's odd rate is a shrink, planned only when the target
   stays non-negative without the difference (**target floor**,
   `removal_is_safe` on the scan model) - otherwise the pair is left
-  alone.  The guard applies to every rate the mutation pass sets.
+  alone.  The same test guards the pass's other mutations: every
+  victim replacement (delete or resource switch) is judged by
+  `removal_is_safe` before it happens, never leaving any planet's
+  net negative - the guarantee spans rates, creates, and victims.
 - **Mutation pass** (only when `--update N` is passed; a plain run is
   report-only): fetch each source's cached `view_supply_chains`
   (which carries `max_supply_chains` = Trade Ministry effective level
@@ -172,10 +176,14 @@ exists in `Client.pm` and is kept there.
      whose direct chain must go) is a delete candidate with distance
      `current`; it applies only when the chain still exists at
      action time.
-  2. **Desired List**: per source, keep only the
-     `max_supply_chains` largest-rate chains from that source's
-     view - deletes are exempt (they free a slot, so they never
-     crowd out a conform).
+   2. **Keep List**: per source, apply at most the
+      `max_supply_chains` largest-rate chains from that source's
+      candidates (slot fitting keeps the desired set itself under
+      the limits, so this rarely binds) - deletes are exempt (they
+      free a slot, so they never crowd out a conform).  Chains the
+      plan mentions but does not apply this run stay protected from
+      victimhood: the victim exclusion in step 4 tests membership
+      in the whole desired set, not just this run's keep list.
   3. **Action List**: sort by distance descending and keep at most the
      `--update N` chains whose desired rate is furthest from the
      current rate - at most N mutations (worst case, all delete+create
@@ -187,12 +195,25 @@ exists in `Client.pm` and is kept there.
      the clone's `RPC/Building/Trade.pm`); a new chain is created if
      the source holds fewer than `max_supply_chains` existing chains;
      otherwise a replacement is chosen from that source's existing
-     chains whose (target, resource) is NOT in the Desired List -
+     chains whose (target, resource) is NOT in the desired set -
      prioritizing chains carrying the same resource, then the highest
-     `resource_hour` - and updated in place when its target already
-     matches the new chain's target, else deleted and recreated with
-     the new target/resource/rate. Views are tracked locally across
-     the pass so slot counts stay accurate without re-fetch RPCs.
+     `resource_hour` - **among the safe ones only**: a victim is
+     taken only when its target keeps a non-negative net without the
+     chain's flow (`removal_is_safe` on raw scan rates: the summary
+     for water/energy/waste, plus the category's positive pool
+     covering its derived consumption for food/ore), with every
+     removal already applied this pass - delete or resource-switch -
+     drained from the reference first, so two same-pass victims can
+     never jointly strand one target.  Stalled chains are always
+     safe (the server already excludes them from the target's
+     flows); unscanned targets are protected by default (no data
+     means no verifiable safety).  A safe victim whose target
+     matches the action's is updated in place (a resource switch,
+     since an exact match would have taken the update path above),
+     else deleted and recreated with the new target/resource/rate.
+     No safe victim: the action warns and drops.  Views are
+     tracked locally across the pass so slot counts stay accurate
+     without re-fetch RPCs.
 - **Duty ships are never managed by the script.** No
   `add_fleet_to_supply_duty`/`remove_supply_fleet` calls, no
   percent-transferred loops, no balance-rate trimming for capacity:
@@ -389,10 +410,10 @@ server.)
   excess through intermediaries (above); only when no feasible
   re-route exists does the source keep its largest-rate pairs and
   drop the rest with a visible warning, and only then does the
-  replacement algorithm pick the best victim - same resource first,
-  then the highest transfer rate - among existing chains not in the
-  Desired List; if every slot is desired, the extra action is
-  silently dropped this run.
+  replacement algorithm pick the best safe victim - same resource
+  first, then the highest transfer rate - among existing chains not
+  in the desired set; if no victim is safe (every candidate would
+  strand its target), the action warns and drops this run.
 - Balance flow targeting: per resource type every shippable body
   above the common level sources chains and every receivable body
   below it receives one, sized toward the level; targets above 90% of
