@@ -1057,6 +1057,253 @@ subtest 'cmd_sacrifice' => sub {
   done_testing();
 };
 
+# --- cmd_repair --------------------------------------------------------------------------
+
+subtest 'cmd_repair' => sub {
+  subtest 'bare repair fixes every damaged building, worst first' => sub {
+    reset_state(queue => ["repair\n"]);
+    my $offline = make_building(id => 10, name => 'Oversight Ministry', efficiency => 0, url => '/oversight');
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine');
+    my $farm = make_building(id => 8, name => 'Wheat Farm', efficiency => 95, url => '/wheat');
+    my $fine = make_building(id => 9, name => 'University', efficiency => 100, url => '/university');
+    $buildings = { buildings => { 7 => $mine, 8 => $farm, 9 => $fine, 10 => $offline } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is_deeply(\@c, [ ['building_repair', '/oversight', 10],
+                     ['building_repair', '/mine', 7],
+                     ['building_repair', '/wheat', 8] ],
+              'damaged buildings repaired worst first, offline included');
+    ok(!(grep { $_->[2] == 9 } @c), 'healthy building untouched');
+    like($out, qr/Repaired Mine from 80%/, 'repair reported');
+    is($queue[0], "repair\n", 'repair line retained');
+    is($mine->{efficiency}, 100, 'local efficiency refreshed from the response');
+    done_testing();
+  };
+
+  subtest 'nothing damaged is a silent no-op' => sub {
+    reset_state(queue => ["repair\n"]);
+    $buildings = { buildings => { 7 => make_building(id => 7, name => 'Mine', efficiency => 100, url => '/mine') } };
+    $client = FakeClient->new();
+    my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
+    is(scalar $client->calls_for('building_repair'), 0, 'no repair RPCs when healthy');
+    is($queue[0], "repair\n", 'queue untouched');
+    is($out, '', 'silent when there is nothing to do');
+    is(cmd_repair(0, '', { quiet => 0 }), 'advance', 'advances');
+    done_testing();
+  };
+
+  subtest 'named repair targets one building name' => sub {
+    reset_state(queue => ["repair Mine\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 70, url => '/mine');
+    my $farm = make_building(id => 8, name => 'Wheat Farm', efficiency => 70, url => '/wheat');
+    $buildings = { buildings => { 7 => $mine, 8 => $farm } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'Mine', { quiet => 1 }) };
+    my @c = $client->calls_for('building_repair');
+    is(scalar @c, 1, 'only the named building repaired');
+    is($c[0][2], 7, 'named target picked');
+    ok(!(grep { $_->[2] == 8 } @c), 'other damaged buildings left alone');
+    done_testing();
+  };
+
+  subtest 'unknown name reports and marks the line' => sub {
+    reset_state(queue => ["repair Flurb Factory\n"]);
+    $buildings = { buildings => { 7 => make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine') } };
+    $client = FakeClient->new();
+    my $out = capture { cmd_repair(0, 'Flurb Factory', { quiet => 0 }) };
+    like($out, qr/Cannot repair Flurb Factory: no such building/, 'unknown name reported');
+    is($queue[0], "-repair Flurb Factory\n", 'unknown name marked quiet');
+    is(read_queue_file(), "-repair Flurb Factory\n", 'mark persisted');
+    is(scalar $client->calls_for('building_repair'), 0, 'no repair RPC for an unknown name');
+
+    # an already-marked line is not double-marked
+    my $out2 = capture { cmd_repair(0, 'Flurb Factory', { quiet => 1 }) };
+    is($queue[0], "-repair Flurb Factory\n", 'marked line left alone');
+    done_testing();
+  };
+
+  subtest 'a healthy named building is a silent no-op' => sub {
+    reset_state(queue => ["repair Mine\n"]);
+    $buildings = { buildings => { 7 => make_building(id => 7, name => 'Mine', efficiency => 100, url => '/mine') } };
+    $client = FakeClient->new();
+    my $out = capture { cmd_repair(0, 'Mine', { quiet => 0 }) };
+    is(scalar $client->calls_for('building_repair'), 0, 'no repair RPC when the target is healthy');
+    is($queue[0], "repair Mine\n", 'queue untouched when the target is healthy');
+    is($out, '', 'silent when the named target is healthy');
+    done_testing();
+  };
+
+  subtest 'ore repair consults the cached producer verdicts' => sub {
+    reset_state(queue => ["repair ore\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 50, url => '/mine');
+    my $park = make_building(id => 10, name => 'Park', efficiency => 50, url => '/park');
+    $buildings = { buildings => { 7 => $mine, 10 => $park } };
+    $client = FakeClient->new(responses => {
+      building_type_verdict => sub {
+        my (undef, $url) = @_;
+        return { food => 0, ore => 1 } if $url eq '/mine';
+        return { food => 0, ore => 0 } if $url eq '/park';
+        return;
+      },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'ore', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is(scalar @c, 1, 'verdict-picked producer alone repaired');
+    is($c[0][2], 7, 'the mine is the ore producer');
+    is(scalar $client->calls_for('building_stats_for_level'), 0, 'no stats scan behind a cached verdict');
+    done_testing();
+  };
+
+  subtest 'a missing verdict falls back to stats and records one' => sub {
+    reset_state(queue => ["repair ore\n"]);
+    my $refinery = make_building(id => 11, name => 'Ore Refinery', efficiency => 60, url => '/orerefinery');
+    $buildings = { buildings => { 11 => $refinery } };
+    $client = FakeClient->new(responses => {
+      building_stats_for_level => sub {
+        { building => { ore_hour => 100, food_hour => 0 } }
+      },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'ore', { quiet => 0 }) };
+    is(scalar $client->calls_for('building_repair'), 1, 'stats-scanned producer repaired');
+    my @v = $client->calls_for('record_building_type_verdict');
+    is_deeply($v[0], ['record_building_type_verdict', '/orerefinery', { ore_hour => 100, food_hour => 0 }],
+              'the learned verdict is recorded for the url');
+    done_testing();
+  };
+
+  subtest 'food repair uses the food table without any RPCs' => sub {
+    reset_state(queue => ["repair food\n"]);
+    my $farm = make_building(id => 8, name => 'Wheat Farm', efficiency => 50, url => '/wheat');
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 100, url => '/mine');
+    $buildings = { buildings => { 7 => $mine, 8 => $farm } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'food', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is(scalar @c, 1, 'food producer repaired');
+    is($c[0][2], 8, 'the table named the wheat farm');
+    is(scalar $client->calls_for('building_type_verdict'), 0, 'no verdict lookup for a table building');
+    is(scalar $client->calls_for('building_stats_for_level'), 0, 'no stats scan for a table building');
+    done_testing();
+  };
+
+  subtest 'an always-scan url never trusts a cached verdict' => sub {
+    reset_state(queue => ["repair food\n"]);
+    my $lcot = make_building(id => 12, name => 'Lost City of Tyleon (A)', efficiency => 40, url => '/lcota');
+    $buildings = { buildings => { 12 => $lcot } };
+    $client = FakeClient->new(responses => {
+      building_type_verdict => { food => 0, ore => 0 },
+      building_stats_for_level => sub {
+        { building => { food_hour => 100, ore_hour => 0 } }
+      },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'food', { quiet => 0 }) };
+    is(scalar $client->calls_for('building_type_verdict'), 0, 'verdict cache not consulted for an always-scan url');
+    is(scalar $client->calls_for('building_repair'), 1, 'the stats scan recognized the food producer');
+    done_testing();
+  };
+
+  subtest 'waste repair matches the waste-handling urls' => sub {
+    reset_state(queue => ["repair waste\n"]);
+    my $recycler = make_building(id => 13, name => 'Waste Recycling Center', efficiency => 50, url => '/wasterecycling');
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 50, url => '/mine');
+    $buildings = { buildings => { 7 => $mine, 13 => $recycler } };
+    $client = FakeClient->new(responses => {
+      building_stats_for_level => sub {
+        { building => { waste_hour => 45 } }
+      },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'waste', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is(scalar @c, 1, 'only the waste handler repaired');
+    is($c[0][2], 13, 'the recycling center matched by url');
+    is(scalar $client->calls_for('building_stats_for_level'), 0, 'waste never stats-scans');
+    done_testing();
+  };
+
+  subtest 'water repair reads the building stats directly' => sub {
+    reset_state(queue => ["repair water\n"]);
+    my $plant = make_building(id => 14, name => 'Water Purification Plant', efficiency => 50, url => '/waterpurification');
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 50, url => '/mine');
+    $buildings = { buildings => { 7 => $mine, 14 => $plant } };
+    $client = FakeClient->new(responses => {
+      building_stats_for_level => sub {
+        my (undef, $url) = @_;
+        return { building => { water_hour => 286 } } if $url eq '/waterpurification';
+        return { building => { water_hour => 0 } };
+      },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'water', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is(scalar @c, 1, 'only the water producer repaired');
+    is($c[0][2], 14, 'the purification plant matched');
+    is(scalar $client->calls_for('record_building_type_verdict'), 0, 'no verdict recorded for water');
+    done_testing();
+  };
+
+  subtest 'an RPC failure stops the repair loop' => sub {
+    reset_state(queue => ["repair\n"]);
+    my $a = make_building(id => 1, name => 'Mine A', efficiency => 30, url => '/minea');
+    my $b = make_building(id => 2, name => 'Mine B', efficiency => 60, url => '/mineb');
+    $buildings = { buildings => { 1 => $a, 2 => $b } };
+    $client = FakeClient->new(responses => {
+      building_repair => sub {
+        LacunaRPCException->throw(code => 1011, text => 'Not enough resources to do a partial repair.');
+      },
+    });
+    my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
+    like($out, qr/Couldn't repair Mine A: 1011/, 'failure reported');
+    is(scalar $client->calls_for('building_repair'), 1, 'the loop stops after the first failure');
+    is($queue[0], "repair\n", 'queue untouched on failure');
+    done_testing();
+  };
+
+  subtest 'a partial repair tracks the server efficiency' => sub {
+    reset_state(queue => ["repair\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine');
+    $buildings = { buildings => { 7 => $mine } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 90 } },
+    });
+    my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
+    like($out, qr/Partially repaired Mine from 80% to 90%/, 'partial repair reported');
+    is($mine->{efficiency}, 90, 'local efficiency follows the partial fix');
+    done_testing();
+  };
+
+  subtest 'repair dispatches from run_queue' => sub {
+    reset_state(queue => ["repair Mine\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine');
+    $buildings = { buildings => { 7 => $mine } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { run_queue() };
+    ok($client->calls_for('building_repair'), 'repair dispatched');
+    is(read_queue_file(), "repair Mine\n", 'repair line stays in the queue file');
+
+    # a lookalike word is not dispatched as repair
+    reset_state(queue => ["repairman the wibble\n", "wait 2099-01-01\n"]);
+    $client = FakeClient->new();
+    capture { run_queue() };
+    is($queue[0], "repairman the wibble\n", 'lookalike commands are not dispatched as repair');
+    is(scalar $client->calls_for('building_repair'), 0, 'no repair RPC for a lookalike');
+    done_testing();
+  };
+  done_testing();
+};
+
 # --- cmd_shipbuild --------------------------------------------------------------------------
 
 subtest 'cmd_shipbuild' => sub {

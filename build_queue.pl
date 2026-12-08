@@ -69,6 +69,25 @@ our %foods = (
   "Amalgus Meadow",            "bean",
 );
 
+# Building urls whose output is instance-dynamic (mirrors cargomaster's
+# %ALWAYS_SCAN_URLS): the Ore Ministry's production rides its mining
+# platforms, and the Lost City of Tyleon parts produce at the set's
+# minimum effective level - zero while the set is incomplete.  A
+# producer verdict learned from one instance of these urls must never
+# classify another, so the repair command always stats-scans them.
+our %always_scan_urls = (
+  "/oreministry" => 1,
+  "/lcota" => 1,
+  "/lcotb" => 1,
+  "/lcotc" => 1,
+  "/lcotd" => 1,
+  "/lcote" => 1,
+  "/lcotf" => 1,
+  "/lcotg" => 1,
+  "/lcoth" => 1,
+  "/lcoti" => 1,
+);
+
 # --- run ---------------------------------------------------------------------
 
 sub run {
@@ -147,6 +166,7 @@ sub run_queue {
     my $sig = 'advance';
     if    ($command =~ /^wait *(.*)/o)                  { $sig = cmd_wait($j, $1, $flags); }
     elsif ($command =~ /^demolish (.*)/o)               { $sig = cmd_demolish($j, $1, $flags); }
+    elsif ($command =~ /^repair\b\s*(.*)/o)             { $sig = cmd_repair($j, $1, $flags); }
     elsif ($command =~ /^build (.*)/o)                  { $sig = cmd_build($j, $1, $flags); }
     elsif ($command =~ /^upgrade (\<?) *(\d+) (.*)/o)   { $sig = cmd_upgrade($j, $1, $2, $3, $flags); }
     elsif ($command =~ /^require (\d+x)? *(\d+) (.*)/o) { $sig = cmd_require($j, $1, $2, $3, $flags); }
@@ -209,6 +229,98 @@ sub cmd_demolish {
   @queue = map { s/^\-//; $_; } @queue;
   write_queue();
   return 'reprocess';
+}
+
+# --- repair -------------------------------------------------------------------
+
+# Answer whether a building falls under one of the repair command's
+# resource types.  Food and ore producers are identified the way
+# cargomaster does it: the per-url producer verdicts cached by Client
+# (a verdict learned from any one instance of the url covers every
+# other), with the food-building name table as a no-RPC fast path and
+# the building's own stats as the backstop - except the
+# instance-dynamic urls, which are always stats-scanned.  Water and
+# energy have no verdict cache, so the building's own (permanently
+# cached) stats decide.  Waste cannot be read from the stats at all -
+# every producer sheds waste as a byproduct while the handling
+# buildings consume it - so waste means the waste-handling buildings,
+# recognized by their /waste url prefix.
+sub building_matches_type {
+  my ($building, $type) = @_;
+
+  return ($building->{url} || "") =~ m{^/waste} ? 1 : 0 if $type eq "waste";
+  return 1 if $type eq "food" && $foods{$building->{name}};
+
+  if ($type eq "food" || $type eq "ore") {
+    my $verdict = $always_scan_urls{$building->{url}} ? undef
+                : $client->building_type_verdict($building->{url});
+    return $verdict->{$type} ? 1 : 0 if $verdict;
+  }
+  return 0 unless $building->{url};
+
+  my $stats = eval { $client->building_stats_for_level($building->{url}, $building->{id}, $building->{level}) };
+  my $sb = $stats && $stats->{building} or return 0;
+  $client->record_building_type_verdict($building->{url}, $sb)
+    if $type eq "food" || $type eq "ore";
+  return (($sb->{"${type}_hour"} || 0) > 0) ? 1 : 0;
+}
+
+sub cmd_repair {
+  my ($j, $arg, $flags) = @_;
+  $arg =~ s/^\s+//;
+  $arg =~ s/\s+$//;
+
+  my @buildings = values(%{$buildings->{buildings}});
+  my @damaged = grep { ($_->{efficiency} // 100) < 100 } @buildings;
+
+  my $type = lc($arg);
+  if ($arg && $type =~ /^(?:food|ore|water|energy|waste)\z/) {
+    @damaged = grep { building_matches_type($_, $type) } @damaged;
+  }
+  elsif ($arg) {
+    my @named = grep { $_->{name} eq $arg } @buildings;
+    unless (@named) {
+      emit("Cannot repair $arg: no such building") unless $flags->{quiet} && $sleepy;
+      if ($queue[$j] !~ /^\-/) {
+        splice(@queue, $j, 1, "-$queue[$j]");
+        write_queue();
+      }
+      return 'advance';
+    }
+    @damaged = grep { $_->{name} eq $arg } @damaged;
+  }
+
+  # Nothing damaged is the healthy state: stay quiet and stay in the
+  # queue for the day damage appears.
+  return 'advance' unless @damaged;
+
+  # Worst damage first, so a short resource pool goes to the biggest
+  # production loss while it lasts; a repair that comes up short fixes
+  # what it can and the rest waits for a later run.
+  @damaged = sort { $a->{efficiency} <=> $b->{efficiency} || $a->{name} cmp $b->{name} } @damaged;
+  for my $building (@damaged) {
+    my $was = $building->{efficiency};
+    my $result = eval { $client->building_repair($building->{url}, $building->{id}) };
+    if (my $e = Exception::Class->caught('LacunaRPCException')) {
+      emit("Couldn't repair $building->{name}: ".$e->code." ".$e->text);
+      last;
+    }
+    die $@ if $@;
+    next unless $result;
+    # The response is the building's view; its efficiency is the
+    # server's own post-repair figure - below 100 when the resources
+    # only covered part of the damage - so adopt it for the rest of
+    # the run and a following upgrade no longer trips the efficiency
+    # gate on this building's stale hash entry.
+    my $now = defined($result->{building}{efficiency}) ? $result->{building}{efficiency} : 100;
+    $building->{efficiency} = $now;
+    if ($now >= 100) {
+      emit("Repaired $building->{name} from $was%");
+    } else {
+      emit("Partially repaired $building->{name} from $was% to $now%");
+    }
+  }
+  return 'advance';
 }
 
 # --- build -------------------------------------------------------------------

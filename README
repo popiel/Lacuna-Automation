@@ -57,6 +57,21 @@ build_queue [--body Name] [--queue Name]
     Note that the resources command will only upgrade buildings; it will not
     build new ones.
 
+  repair [<building name> | <resource type>]
+    Repair damaged buildings (efficiency below 100%).
+    With no argument, repair every damaged building, worst damage first.
+    With a building name, repair only the damaged buildings of that name.
+    With a resource type (food, ore, water, energy, waste), repair the
+    damaged buildings that produce that resource; waste matches the
+    waste-handling buildings instead, since every producer sheds waste as a
+    byproduct (recycling, sequestration, treatment, exchanger, digester,
+    waste energy).  Producers are recognized the way cargomaster does it:
+    the cached per-url producer verdicts, with the food-building name table
+    as a fast path and the building's own stats as the backstop.
+    The command stays in the queue and acts again whenever new damage
+    appears; repairs are instant, and a partial repair (not enough
+    resources for the full fix) leaves the building for a later run.
+
   Additional options:
   Prefix a queue entry with ! to make it non-skippable.
   Prefix a queue entry with - to make emit less noise to the logs.
