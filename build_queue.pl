@@ -234,21 +234,24 @@ sub cmd_demolish {
 # --- repair -------------------------------------------------------------------
 
 # Answer whether a building falls under one of the repair command's
-# resource types.  Food and ore producers are identified the way
-# cargomaster does it: the per-url producer verdicts cached by Client
-# (a verdict learned from any one instance of the url covers every
-# other), with the food-building name table as a no-RPC fast path and
-# the building's own stats as the backstop - except the
-# instance-dynamic urls, which are always stats-scanned.  Water and
-# energy have no verdict cache, so the building's own (permanently
-# cached) stats decide.  Waste cannot be read from the stats at all -
-# every producer sheds waste as a byproduct while the handling
-# buildings consume it - so waste means the waste-handling buildings,
-# recognized by their /waste url prefix.
+# categories.  Food and ore producers are identified the way cargomaster
+# does it: the per-url producer verdicts cached by Client (a verdict
+# learned from any one instance of the url covers every other), with
+# the food-building name table as a no-RPC fast path and the building's
+# own stats as the backstop - except the instance-dynamic urls, which
+# are always stats-scanned.  Water and energy have no verdict cache, so
+# the building's own (permanently cached) stats decide.  Waste cannot
+# be read from the stats at all - every producer sheds waste as a
+# byproduct while the handling buildings consume it - so waste means
+# the waste-handling buildings, recognized by their /waste url prefix.
+# Platforms (terraforming and mining, by url) and tyleons (by name)
+# are repairman's own categories.
 sub building_matches_type {
   my ($building, $type) = @_;
 
   return ($building->{url} || "") =~ m{^/waste} ? 1 : 0 if $type eq "waste";
+  return ($building->{url} || "") =~ /platform/i ? 1 : 0 if $type eq "platform";
+  return ($building->{name} || "") =~ /tyleon/i ? 1 : 0 if $type eq "tyleon";
   return 1 if $type eq "food" && $foods{$building->{name}};
 
   if ($type eq "food" || $type eq "ore") {
@@ -265,6 +268,53 @@ sub building_matches_type {
   return (($sb->{"${type}_hour"} || 0) > 0) ? 1 : 0;
 }
 
+# Total resources needed to restore a damaged building.  The buildings
+# list already carries repair_costs for damaged buildings; when it does
+# not, the building's view does (repairman's source).  A view that
+# cannot be fetched (a fully offline building refuses to be viewed)
+# leaves the price unknown - the building is still repaired, just
+# ordered last.
+sub repair_cost {
+  my $building = shift;
+  my $costs = $building->{repair_costs};
+  if (!$costs) {
+    my $view = eval { $client->building_view($building->{url}, $building->{id}) };
+    if (my $e = Exception::Class->caught('LacunaRPCException')) {
+      return undef;
+    }
+    die $@ if $@;
+    $costs = $view && $view->{building}{repair_costs};
+  }
+  return undef unless $costs;
+  return List::Util::sum(values %$costs);
+}
+
+# Attempt one repair.  The response is the building's view; its
+# efficiency is the server's own post-repair figure - below 100 when
+# the resources only covered part of the damage - so adopt it for the
+# rest of the run and a following upgrade no longer trips the
+# efficiency gate on this building's stale hash entry.  True when the
+# repair went through.
+sub attempt_repair {
+  my $building = shift;
+  my $was = $building->{efficiency};
+  my $result = eval { $client->building_repair($building->{url}, $building->{id}) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    emit("Couldn't repair $building->{name}: ".$e->code." ".$e->text);
+    return 0;
+  }
+  die $@ if $@;
+  return 0 unless $result;
+  my $now = defined($result->{building}{efficiency}) ? $result->{building}{efficiency} : 100;
+  $building->{efficiency} = $now;
+  if ($now >= 100) {
+    emit("Repaired $building->{name} from $was%");
+  } else {
+    emit("Partially repaired $building->{name} from $was% to $now%");
+  }
+  return 1;
+}
+
 sub cmd_repair {
   my ($j, $arg, $flags) = @_;
   $arg =~ s/^\s+//;
@@ -274,7 +324,8 @@ sub cmd_repair {
   my @damaged = grep { ($_->{efficiency} // 100) < 100 } @buildings;
 
   my $type = lc($arg);
-  if ($arg && $type =~ /^(?:food|ore|water|energy|waste)\z/) {
+  if ($arg && $type =~ /^(?:food|ore|water|energy|waste|platforms?|tyleon)\z/) {
+    $type = "platform" if $type eq "platforms";
     @damaged = grep { building_matches_type($_, $type) } @damaged;
   }
   elsif ($arg) {
@@ -294,31 +345,50 @@ sub cmd_repair {
   # queue for the day damage appears.
   return 'advance' unless @damaged;
 
-  # Worst damage first, so a short resource pool goes to the biggest
-  # production loss while it lasts; a repair that comes up short fixes
-  # what it can and the rest waits for a later run.
-  @damaged = sort { $a->{efficiency} <=> $b->{efficiency} || $a->{name} cmp $b->{name} } @damaged;
-  for my $building (@damaged) {
-    my $was = $building->{efficiency};
-    my $result = eval { $client->building_repair($building->{url}, $building->{id}) };
-    if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("Couldn't repair $building->{name}: ".$e->code." ".$e->text);
-      last;
+  # Repairman's ordering: free repairs go first, then the priced ones,
+  # cheapest first - a short resource pool fixes as many buildings as
+  # it can reach.
+  my (@free, @priced);
+  for my $building (sort { $a->{name} cmp $b->{name} } @damaged) {
+    my $cost = repair_cost($building);
+    if (defined($cost) && $cost == 0) { push(@free, $building); }
+    elsif (defined($cost))            { push(@priced, [$building, $cost]); }
+    else                              { push(@priced, [$building, EFFECTIVELY_NEVER]); }
+  }
+  @priced = sort { $a->[1] <=> $b->[1] || $a->[0]{name} cmp $b->[0]{name} } @priced;
+  attempt_repair($_) for @free;
+
+  # The priced picks follow repairman's loop: the cheapest remaining by
+  # default, the cheapest platform first while the body is out of plots
+  # (platforms reclaim plots), and whenever a Tyleon comes due, the
+  # most expensive remaining Tyleon instead.
+  my $plots;
+  while (@priced) {
+    my $pick_i = 0;
+    if (grep { ($_->[0]{url} || "") =~ /platform/ } @priced) {
+      $plots //= do {
+        my $status = $client->estimated_body_status($body_id) // $client->body_status($body_id);
+        ($status && $status->{plots_available}) // 0;
+      };
+      if ($plots < 0) {
+        $pick_i = first { ($priced[$_][0]{url} || "") =~ /platform/ } 0 .. $#priced;
+      }
     }
-    die $@ if $@;
-    next unless $result;
-    # The response is the building's view; its efficiency is the
-    # server's own post-repair figure - below 100 when the resources
-    # only covered part of the damage - so adopt it for the rest of
-    # the run and a following upgrade no longer trips the efficiency
-    # gate on this building's stale hash entry.
-    my $now = defined($result->{building}{efficiency}) ? $result->{building}{efficiency} : 100;
-    $building->{efficiency} = $now;
-    if ($now >= 100) {
-      emit("Repaired $building->{name} from $was%");
-    } else {
-      emit("Partially repaired $building->{name} from $was% to $now%");
+    if (($priced[$pick_i][0]{name} || "") =~ /tyleon/i) {
+      for my $i (reverse 0 .. $#priced) {
+        next unless ($priced[$i][0]{name} || "") =~ /tyleon/i;
+        $pick_i = $i;
+        last;
+      }
     }
+    my ($building, $cost) = @{$priced[$pick_i]};
+    splice(@priced, $pick_i, 1);
+    next if attempt_repair($building);
+    # A failed repair means the pool is too dry for this building;
+    # cheaper candidates may still be fixable, but once the failure
+    # was itself the cheapest remaining pick nothing costlier will
+    # fly either - stop rather than burn the calls.
+    last unless grep { $_->[1] < $cost } @priced;
   }
   return 'advance';
 }

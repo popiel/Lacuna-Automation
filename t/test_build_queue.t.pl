@@ -113,6 +113,7 @@ sub make_building {
     efficiency => $args{efficiency} // 100,
     upgrade    => $args{upgrade},
   };
+  $b->{repair_costs} = $args{repair_costs} if exists $args{repair_costs};
   for my $type (qw(food ore water energy waste)) {
     $b->{"${type}_hour"} = $args{"${type}_hour"} // 0;
   }
@@ -1060,26 +1061,69 @@ subtest 'cmd_sacrifice' => sub {
 # --- cmd_repair --------------------------------------------------------------------------
 
 subtest 'cmd_repair' => sub {
-  subtest 'bare repair fixes every damaged building, worst first' => sub {
+  subtest 'bare repair follows repairman ordering: free first, cheapest first' => sub {
     reset_state(queue => ["repair\n"]);
-    my $offline = make_building(id => 10, name => 'Oversight Ministry', efficiency => 0, url => '/oversight');
-    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine');
-    my $farm = make_building(id => 8, name => 'Wheat Farm', efficiency => 95, url => '/wheat');
+    my $free = make_building(id => 10, name => 'Zebra Free Hall', efficiency => 99, url => '/zebra',
+      repair_costs => { food => 0, water => 0, ore => 0, energy => 0 });
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine',
+      repair_costs => { food => 10, water => 10, ore => 10, energy => 0 });
+    my $offline = make_building(id => 11, name => 'Oversight Ministry', efficiency => 0, url => '/oversight',
+      repair_costs => { food => 20, water => 20, ore => 20, energy => 0 });
+    my $farm = make_building(id => 8, name => 'Wheat Farm', efficiency => 95, url => '/wheat',
+      repair_costs => { food => 30, water => 30, ore => 30, energy => 0 });
     my $fine = make_building(id => 9, name => 'University', efficiency => 100, url => '/university');
-    $buildings = { buildings => { 7 => $mine, 8 => $farm, 9 => $fine, 10 => $offline } };
+    $buildings = { buildings => { 7 => $mine, 8 => $farm, 9 => $fine, 10 => $free, 11 => $offline } };
     $client = FakeClient->new(responses => {
       building_repair => { building => { efficiency => 100 } },
     });
     my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
     my @c = $client->calls_for('building_repair');
-    is_deeply(\@c, [ ['building_repair', '/oversight', 10],
+    is_deeply(\@c, [ ['building_repair', '/zebra', 10],
                      ['building_repair', '/mine', 7],
+                     ['building_repair', '/oversight', 11],
                      ['building_repair', '/wheat', 8] ],
-              'damaged buildings repaired worst first, offline included');
+              'free repairs first, then cheapest first, offline buildings included');
     ok(!(grep { $_->[2] == 9 } @c), 'healthy building untouched');
     like($out, qr/Repaired Mine from 80%/, 'repair reported');
+    is(scalar $client->calls_for('building_view'), 0, 'no view RPCs behind list repair costs');
     is($queue[0], "repair\n", 'repair line retained');
     is($mine->{efficiency}, 100, 'local efficiency refreshed from the response');
+    done_testing();
+  };
+
+  subtest 'unpriced buildings fall back to the view and sort last' => sub {
+    reset_state(queue => ["repair\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine',
+      repair_costs => { food => 10, water => 10, ore => 10, energy => 0 });
+    my $mystery = make_building(id => 12, name => 'Mystery Barn', efficiency => 50, url => '/mystery');
+    $buildings = { buildings => { 7 => $mine, 12 => $mystery } };
+    $client = FakeClient->new(responses => {
+      building_view => { building => { repair_costs => { food => 20, water => 20, ore => 20, energy => 20 } } },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, '', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is_deeply(\@c, [ ['building_repair', '/mine', 7], ['building_repair', '/mystery', 12] ],
+              'the view-priced building repairs after the cheaper list-priced one');
+    is(scalar $client->calls_for('building_view'), 1, 'only the unpriced building needed a view');
+
+    # a view that refuses (a fully offline building) still gets repaired, ordered last
+    reset_state(queue => ["repair\n"]);
+    my $cheap = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine',
+      repair_costs => { food => 5, water => 5, ore => 5, energy => 0 });
+    my $ghost = make_building(id => 12, name => 'Ghost Silo', efficiency => 0, url => '/ghost');
+    $buildings = { buildings => { 7 => $cheap, 12 => $ghost } };
+    $client = FakeClient->new(responses => {
+      building_view => sub {
+        LacunaRPCException->throw(code => 1013, text => 'Ghost Silo is currently offline.');
+      },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
+    my @c2 = $client->calls_for('building_repair');
+    is_deeply(\@c2, [ ['building_repair', '/mine', 7], ['building_repair', '/ghost', 12] ],
+              'an unpriceable building is still repaired, after the priced ones');
+    ok((grep { $_->[2] == 12 } @c2), 'the offline building reached the repair RPC');
     done_testing();
   };
 
@@ -1252,10 +1296,12 @@ subtest 'cmd_repair' => sub {
     done_testing();
   };
 
-  subtest 'an RPC failure stops the repair loop' => sub {
+  subtest 'an RPC failure on the cheapest pick stops the loop' => sub {
     reset_state(queue => ["repair\n"]);
-    my $a = make_building(id => 1, name => 'Mine A', efficiency => 30, url => '/minea');
-    my $b = make_building(id => 2, name => 'Mine B', efficiency => 60, url => '/mineb');
+    my $a = make_building(id => 1, name => 'Mine A', efficiency => 30, url => '/minea',
+      repair_costs => { food => 3, water => 3, ore => 3, energy => 0 });
+    my $b = make_building(id => 2, name => 'Mine B', efficiency => 60, url => '/mineb',
+      repair_costs => { food => 6, water => 6, ore => 6, energy => 0 });
     $buildings = { buildings => { 1 => $a, 2 => $b } };
     $client = FakeClient->new(responses => {
       building_repair => sub {
@@ -1264,8 +1310,160 @@ subtest 'cmd_repair' => sub {
     });
     my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
     like($out, qr/Couldn't repair Mine A: 1011/, 'failure reported');
-    is(scalar $client->calls_for('building_repair'), 1, 'the loop stops after the first failure');
+    is(scalar $client->calls_for('building_repair'), 1,
+       'nothing costlier is attempted once the cheapest pick failed');
     is($queue[0], "repair\n", 'queue untouched on failure');
+    done_testing();
+  };
+
+  subtest 'a failed jump pick falls back to the cheaper candidates' => sub {
+    # negative plots: the platform jump fails, the cheaper mine still goes
+    reset_state(queue => ["repair\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine',
+      repair_costs => { food => 5, water => 5, ore => 5, energy => 5 });
+    my $plat = make_building(id => 15, name => 'Terraforming Platform1', efficiency => 80,
+      url => '/terraformingplatform1',
+      repair_costs => { food => 10, water => 10, ore => 10, energy => 10 });
+    $buildings = { buildings => { 7 => $mine, 15 => $plat } };
+    $client = FakeClient->new(responses => {
+      body_status => { plots_available => -1 },
+      building_repair => sub {
+        my (undef, $url, $id) = @_;
+        LacunaRPCException->throw(code => 1011, text => 'Not enough resources to do a partial repair.')
+          if $url eq '/terraformingplatform1';
+        return { building => { efficiency => 100 } };
+      },
+    });
+    my $out = capture { cmd_repair(0, '', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is_deeply(\@c, [ ['building_repair', '/terraformingplatform1', 15],
+                     ['building_repair', '/mine', 7] ],
+              'the platform is attempted first, then the cheaper mine');
+    like($out, qr/Couldn't repair Terraforming Platform1: 1011/, 'platform failure reported');
+    like($out, qr/Repaired Mine from 80%/, 'the cheaper candidate still repaired');
+    done_testing();
+  };
+
+  subtest 'platforms go first while the body is out of plots' => sub {
+    reset_state(queue => ["repair\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine',
+      repair_costs => { food => 5, water => 5, ore => 5, energy => 5 });
+    my $plat = make_building(id => 15, name => 'Terraforming Platform1', efficiency => 80,
+      url => '/terraformingplatform1',
+      repair_costs => { food => 10, water => 10, ore => 10, energy => 10 });
+    $buildings = { buildings => { 7 => $mine, 15 => $plat } };
+    $client = FakeClient->new(responses => {
+      body_status => { plots_available => -1 },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, '', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is_deeply(\@c, [ ['building_repair', '/terraformingplatform1', 15],
+                     ['building_repair', '/mine', 7] ],
+              'the platform is repaired before the cheaper mine at negative plots');
+
+    # with plots to spare the cheapest-first order applies again
+    reset_state(queue => ["repair\n"]);
+    my $mine2 = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine',
+      repair_costs => { food => 5, water => 5, ore => 5, energy => 5 });
+    my $plat2 = make_building(id => 15, name => 'Terraforming Platform1', efficiency => 80,
+      url => '/terraformingplatform1',
+      repair_costs => { food => 10, water => 10, ore => 10, energy => 10 });
+    $buildings = { buildings => { 7 => $mine2, 15 => $plat2 } };
+    $client = FakeClient->new(responses => {
+      body_status => { plots_available => 2 },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, '', { quiet => 0 }) };
+    my @c2 = $client->calls_for('building_repair');
+    is_deeply(\@c2, [ ['building_repair', '/mine', 7],
+                     ['building_repair', '/terraformingplatform1', 15] ],
+              'cheapest first once the plot deficit is gone');
+    done_testing();
+  };
+
+  subtest 'the most expensive tyleon comes due first' => sub {
+    reset_state(queue => ["repair\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine',
+      repair_costs => { food => 12, water => 12, ore => 12, energy => 14 });
+    my $a = make_building(id => 20, name => 'Lost City of Tyleon (A)', efficiency => 60, url => '/lcota',
+      repair_costs => { food => 25, water => 25, ore => 25, energy => 25 });
+    my $b = make_building(id => 21, name => 'Lost City of Tyleon (B)', efficiency => 60, url => '/lcotb',
+      repair_costs => { food => 50, water => 50, ore => 50, energy => 50 });
+    $buildings = { buildings => { 7 => $mine, 20 => $a, 21 => $b } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, '', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is_deeply(\@c, [ ['building_repair', '/mine', 7],
+                     ['building_repair', '/lcotb', 21],
+                     ['building_repair', '/lcota', 20] ],
+              'cheapest non-tyleon first, then the priciest tyleon ahead of the cheaper one');
+    done_testing();
+  };
+
+  subtest 'platforms and tyleon are repair categories' => sub {
+    reset_state(queue => ["repair Platforms\n"]);
+    my $plat = make_building(id => 15, name => 'Terraforming Platform1', efficiency => 80,
+      url => '/terraformingplatform1');
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine');
+    $buildings = { buildings => { 7 => $mine, 15 => $plat } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'Platforms', { quiet => 0 }) };
+    my @c = $client->calls_for('building_repair');
+    is(scalar @c, 1, 'only the platform repaired');
+    is($c[0][2], 15, 'platform category matched by url');
+    ok(!(grep { $_->[2] == 7 } @c), 'non-platforms left alone');
+
+    reset_state(queue => ["repair TYLEON\n"]);
+    my $mine2 = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine');
+    my $a = make_building(id => 20, name => 'Lost City of Tyleon (A)', efficiency => 60, url => '/lcota');
+    my $temple = make_building(id => 21, name => 'Temple of Tyleon', efficiency => 60, url => '/temple');
+    $buildings = { buildings => { 7 => $mine2, 20 => $a, 21 => $temple } };
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, 'TYLEON', { quiet => 0 }) };
+    my @c2 = $client->calls_for('building_repair');
+    is(scalar @c2, 2, 'every tyleon-named building repaired');
+    ok(!(grep { $_->[2] == 7 } @c2), 'the mine left alone');
+    done_testing();
+  };
+
+  subtest 'repairs neither block nor wait for builds' => sub {
+    # a build in progress does not hold the repair back
+    reset_state(queue => ["repair\n"]);
+    my $mine = make_building(id => 7, name => 'Mine', efficiency => 80, url => '/mine');
+    $buildings = { buildings => { 7 => $mine } };
+    @builds = ('Mine');
+    $client = FakeClient->new(responses => {
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { cmd_repair(0, '', { quiet => 0 }) };
+    ok($client->calls_for('building_repair'), 'repair proceeds while a build is in progress');
+    is_deeply(\@builds, ['Mine'], 'the repair adds nothing to the build list');
+
+    # and the repair does not hold the following upgrade back in the same pass
+    reset_state(queue => ["repair\n", "upgrade 5 Mine\n"]);
+    my $upmine = make_building(id => 7, name => 'Mine', level => 5, efficiency => 80, url => '/mine',
+      upgrade => { cost => modest_cost(), production => { ore_hour => 10 } });
+    $buildings = { buildings => { 7 => $upmine } };
+    $client = FakeClient->new(responses => {
+      body_status => sub { default_status() },
+      building_stats_for_level => sub {
+        { building => { upgrade => $upmine->{upgrade} } }
+      },
+      building_view_cached => { building => { upgrade => { can => 1 } } },
+      building_upgrade => { building => { pending_build => { end => '01 01 2099 00:00:00 +0000' } } },
+      building_repair => { building => { efficiency => 100 } },
+    });
+    capture { run_queue() };
+    ok($client->calls_for('building_repair'), 'repair dispatched');
+    ok($client->calls_for('building_upgrade'), 'the following upgrade ran in the same pass');
+    is(read_queue_file(), "repair\n", 'upgrade consumed, repair line retained');
     done_testing();
   };
 
