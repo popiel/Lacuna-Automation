@@ -46,6 +46,8 @@ GetOptions(\%opts,
     'scan-sectors=i',
     'load-stars:s',
     'all-sectors',
+    'scan-mail',
+    'noaction',
 );
 
 usage() if $opts{h};
@@ -234,6 +236,11 @@ SQL
     }
 
     output("$db_file synchronized with $opts{'merge-db'}\n");
+}
+
+if ($opts{'scan-mail'}) {
+    scan_mail_mode();
+    exit;
 }
 
 my %probed;
@@ -703,6 +710,7 @@ CREATE TABLE orbitals (
 
     empire_id      int,
     last_checked   datetime,
+    last_scanned   datetime,
     station_id     int,
     PRIMARY KEY(star_id, orbit),
     FOREIGN KEY(star_id) REFERENCES stars(id)
@@ -805,6 +813,12 @@ sub upgrade_star_db {
             'select y from stars indexed by star_y limit 1',
             ['create index if not exists star_y on stars(y)'],
         ],
+        [
+            'select last_scanned from orbitals limit 1',
+            [
+                'alter table orbitals add last_scanned datetime',
+            ],
+        ],
     );
 
     check_and_upgrade(@$_) for @tests;
@@ -830,6 +844,75 @@ sub check_and_upgrade {
     }
 }
 
+sub scan_mail_mode {
+    my $ok = eval { $star_db->do('select last_scanned from orbitals limit 1'); 1 };
+    unless ($ok) {
+        die "Database is missing orbitals.last_scanned; run with --upgrade first\n";
+    }
+
+    my ($updated, $trashed, $unrecorded, $passes) = (0, 0, 0, 0);
+    while ($passes++ < 50) {
+        my $inbox = $client->mail_inbox({ page_number => 1 });
+        my @matches;
+        for my $message (@{$inbox->{messages} || []}) {
+            my @tags = @{$message->{tags} || []};
+            # Live traffic tags scan mail with Attack only; the server clone's
+            # templates also list Alert, but live mails do not carry it.
+            next unless grep { $_ eq 'Attack' } @tags;
+            next unless ($message->{subject} || '') =~ /^(?:Scanner Results|Asteroid Found)\z/;
+            push @matches, $message;
+        }
+        last unless @matches;
+
+        my @trash_ids;
+        for my $message (@matches) {
+            my $detail = $client->mail_message($message->{id});
+            my $body = $detail && $detail->{message} ? $detail->{message}{body} : '';
+            my ($x, $y, $name) = $body =~ /\{Starmap (-?\d+) (-?\d+) ([^}]+)\}/;
+            my $when = defined($message->{date}) ? Client::parse_time($message->{date}) : undef;
+            unless (defined($x) && defined($y) && $when) {
+                output("message $message->{id} ('$message->{subject}') has no parseable scan target or date; leaving it in the inbox\n");
+                next;
+            }
+            my $stamp = strftime('%Y-%m-%d %H:%M:%S', gmtime($when));
+            if ($opts{noaction}) {
+                output("(noaction) scan of $name ($x,$y) at $stamp\n");
+                push @trash_ids, $message->{id};
+                next;
+            }
+            my $rows = $star_db->do(
+                q{update orbitals set last_scanned = ? where x = ? and y = ?
+                  and (last_scanned is null or last_scanned < ?)},
+                {}, $stamp, $x, $y, $stamp);
+            $updated += $rows;
+            if (!$rows) {
+                my ($exists) = $star_db->selectrow_array(
+                    q{select 1 from orbitals where x = ? and y = ?}, {}, $x, $y);
+                if (!$exists) {
+                    $unrecorded++;
+                    output("scan of $name ($x,$y) at $stamp has no orbitals row; not recorded\n");
+                }
+            }
+            push @trash_ids, $message->{id};
+        }
+
+        if ($opts{noaction}) {
+            output("(noaction) would trash " . scalar(@trash_ids) . " scan mail(s)\n");
+            last;
+        }
+
+        # Commit before trashing: a crash between the two leaves the mail to be
+        # reprocessed (the update is idempotent), never a trashed but unrecorded scan.
+        $star_db->commit;
+        last unless @trash_ids;
+        my $result = $client->mail_trash(\@trash_ids);
+        $trashed += scalar @{$result->{success} || []};
+    }
+    output(($opts{noaction} ? '(noaction) ' : '')
+           . "scan mail: recorded $updated, unrecordable $unrecorded, trashed $trashed\n");
+    return;
+}
+
 sub usage {
     diag(<<END);
 Usage: $0 [options]
@@ -851,9 +934,14 @@ Options:
                            If this is not specified, all relevant colonies will
                            be inspected.
   --scan-nearby          - Scan around your planets and space stations for other
-                           planets to send excavators to.
+                            planets to send excavators to.
   --scan-sectors <num>   - Scan <num> sectors around each planet. Default is 1.
-                           (Each sector is a 30x30 square.)
+                            (Each sector is a 30x30 square.)
+  --scan-mail            - Read scanner arrival mails ("Scanner Results" /
+                           "Asteroid Found"), record each scan's time on the
+                           matching orbitals row, then trash the mail.
+  --noaction             - With --scan-mail: report what would be recorded and
+                           trashed without writing to the database or trashing.
 END
     exit 1;
 }

@@ -2,11 +2,13 @@ use strict;
 use warnings;
 
 use Test::More;
+use DBI;
 use File::Basename qw(dirname);
 use File::Path qw(make_path);
 use File::Spec;
 use Cwd qw(abs_path);
 use File::Temp qw(tempdir);
+use POSIX qw(strftime);
 
 our $script;
 
@@ -16,17 +18,29 @@ BEGIN {
 }
 require $script;
 
-our ($noaction, $quiet, $missions_dir, $debug, $copies_goal, $copies_keep, $list_at,
-     $stored_ttl, @exclude_body_names,
+our ($noaction, $quiet, $missions_dir, $debug, $copies_goal, $copies_keep,
+     $list_at, $stored_ttl, @exclude_body_names,
      $client, $empire_name, $essentia_floor, $transmute_cap, $sst_body_id,
      $current_body_name, $server_mission_dir, $server_lib_dir, $prioritized_specs,
      @ore_types, @food_types,
+     $db_file, $star_db, $star_db_failed,
      %buildings_for, %mc_for, %trade_for, %transporter_for, %ports_for, %yards_for,
-     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded);
+     %body_coords, %body_name, %glyph_halls_cache, %ships_by_body, %excluded,
+     %missing_ship_reported);
 
 $noaction = 1;
 $quiet    = 1;
 $debug    = 0;
+
+# No test should ever consult the real stars.db in the repo root.
+sub reset_star_db {
+  my ($path) = @_;
+  $star_db = undef;
+  $star_db_failed = 0;
+  $db_file = defined($path) ? $path
+           : File::Spec->catfile(tempdir(CLEANUP => 1), 'stars-missing.db');
+}
+reset_star_db();
 
 subtest 'sanitize_title' => sub {
   plan tests => 5;
@@ -1616,6 +1630,342 @@ subtest 'fleet movement without a spare docked ship is a blocker' => sub {
   %body_coords = %$saved_coords;
 };
 
+subtest 'fleet movements send from the nearest body with a docked ship' => sub {
+  plan tests => 3;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  reset_star_db();
+  %transporter_for = ();
+  %trade_for = ();
+  %ports_for = ();
+  %excluded = ();
+  %yards_for = ();
+  %body_name = (10 => 'Alpha', 20 => 'Beta');
+  %body_coords = (10 => [0, 0], 20 => [100, 0]);
+  %ships_by_body = (
+    10 => [ { id => 11, name => 'Probe', type => 'probe', task => 'Docked',
+             speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 } ],
+    20 => [ { id => 21, name => 'Probe', type => 'probe', task => 'Docked',
+             speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 } ],
+  );
+  my %sent;
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    body_status => { happiness => 1000 },
+    trade_stored_resources => { resources => {} },
+    send_ship => sub {
+      my ($self, $ship_id, $target) = @_;
+      $sent{$ship_id} = [$target->{x}, $target->{y}];
+      return { ship => { id => $ship_id, date_arrives => future_stamp(time() + 7200) } };
+    },
+  });
+
+  my $mission = {
+    id => 33, name => 'Near Far', description => 'x',
+    objectives => [ '1 Send Probe to East Star (90,5).', '1 Send Probe to West Star (5,5).' ],
+    rewards => ['1 Lost City of Tyleon (A) level 1 plan'],
+    max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 10, 100),
+    mission => $mission,
+    on => [ { body_id => 10, building_id => 100 } ],
+    class => 'lcot',
+  };
+  fulfill_missions([$entry], { 10 => { plans => [] }, 20 => { plans => [] } });
+
+  is_deeply(\%sent, { 21 => [90, 5], 11 => [5, 5] },
+            'each movement dispatched from the body nearest its target');
+  is(scalar $client->calls_for('send_ship'), 2, 'both movements sent');
+  is(scalar(grep { $_->{action} eq 'blocker' } @{$entry->{rec}{actions}}), 0,
+     'no blockers when every movement got a ship');
+
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
+subtest 'recently probed or scanned targets skip the send' => sub {
+  plan tests => 7;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  %transporter_for = ();
+  %trade_for = ();
+  %ports_for = ();
+  %excluded = ();
+  %yards_for = ();
+  %body_name = (10 => 'Alpha');
+  %body_coords = (10 => [0, 0]);
+  %ships_by_body = (10 => [
+    (map { { id => $_, name => 'Probe', type => 'probe', task => 'Docked',
+             speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 } }
+         11 .. 14 ),
+    (map { { id => $_, name => 'Scanner', type => 'scanner', task => 'Docked',
+             speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 } }
+         31, 32 ),
+  ]);
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    body_status => { happiness => 1000 },
+    trade_stored_resources => { resources => {} },
+    send_ship => sub {
+      my ($self, $ship_id, $target) = @_;
+      return { ship => { id => $ship_id, date_arrives => future_stamp(time() + 7200) } };
+    },
+  });
+
+  my $db_dir = tempdir(CLEANUP => 1);
+  my $db_path = File::Spec->catfile($db_dir, 'stars.db');
+  my $dbh = DBI->connect("dbi:SQLite:dbname=$db_path", undef, undef, { RaiseError => 1 });
+  $dbh->do('create table stars (id int primary key, x int, y int)');
+  $dbh->do('create table orbitals (star_id int, orbit int, x int, y int,'
+           .' last_checked datetime, last_scanned datetime, primary key (star_id, orbit))');
+  $dbh->do('insert into stars values (1, 5, 5)');
+  $dbh->do('insert into stars values (2, 7, 7)');
+  $dbh->do('insert into stars values (3, 300, 300)');
+  my $fresh = strftime('%Y-%m-%d %H:%M:%S', gmtime(time() - 10 * 86400));
+  my $stale = strftime('%Y-%m-%d %H:%M:%S', gmtime(time() - 40 * 86400));
+  $dbh->do('insert into orbitals values (1, 1, 50, 50, ?, null)', {}, $fresh);
+  $dbh->do('insert into orbitals values (2, 1, 60, 60, ?, null)', {}, $stale);
+  $dbh->do('insert into orbitals values (3, 1, 150, 150, null, ?)', {}, $fresh);
+  $dbh->do('insert into orbitals values (3, 2, 160, 160, null, ?)', {}, $stale);
+  $dbh->disconnect;
+  reset_star_db($db_path);
+
+  my $mission = {
+    id => 34, name => 'Mixed Freshness', description => 'x',
+    objectives => [
+      '1 Send Probe to Fresh Star (5,5).',
+      '1 Send Probe to Stale Star (7,7).',
+      '1 Send Scanner to Fresh Body (150,150).',
+      '1 Send Scanner to Stale Body (160,160).',
+      '1 Send Scanner to Unknown Body (99,99).',
+    ],
+    rewards => ['1 Lost City of Tyleon (A) level 1 plan'],
+    max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 10, 100),
+    mission => $mission,
+    on => [ { body_id => 10, building_id => 100 } ],
+    class => 'lcot',
+  };
+  fulfill_missions([$entry], { 10 => { plans => [] } });
+
+  my @sends = $client->calls_for('send_ship');
+  is(scalar @sends, 3, 'only the movements without recent evidence are sent');
+  my @targets = sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] }
+                map { [$_->[2]{x}, $_->[2]{y}] } @sends;
+  is_deeply(\@targets, [ [7, 7], [99, 99], [160, 160] ],
+            'stale and unknown targets dispatched');
+  my @skips = grep { $_->{action} eq 'db_skip' } @{$entry->{rec}{actions}};
+  is(scalar @skips, 2, 'one db_skip action per freshly evidenced movement');
+  is(scalar(grep { $_->{ship_type} eq 'probe' } @skips), 1, 'the fresh star was skipped');
+  is(scalar(grep { $_->{ship_type} eq 'scanner' } @skips), 1, 'the fresh scan was skipped');
+
+  # A second run neither re-sends nor re-records the skips.
+  fulfill_missions([$entry], { 10 => { plans => [] } });
+  is(scalar $client->calls_for('send_ship'), 3, 'no additional sends on the second run');
+  is(scalar(grep { $_->{action} eq 'db_skip' } @{$entry->{rec}{actions}}), 2,
+     'db_skip actions are not duplicated across runs');
+
+  $star_db->disconnect if $star_db;
+  reset_star_db();
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
+subtest 'a 1013 shortfall sends when nothing was ever sent' => sub {
+  plan tests => 2;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  reset_star_db();
+  %transporter_for = ();
+  %trade_for = ();
+  %ports_for = ();
+  %excluded = ();
+  %yards_for = ();
+  %body_name = (10 => 'Alpha');
+  %body_coords = (10 => [0, 0]);
+  %ships_by_body = (10 => [
+    { id => 11, name => 'Probe', type => 'probe', task => 'Docked',
+      speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 },
+  ]);
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    send_ship => sub {
+      my ($self, $ship_id, $target) = @_;
+      return { ship => { id => $ship_id, date_arrives => future_stamp(time() + 7200) } };
+    },
+  });
+
+  my $mission = {
+    id => 35, name => 'Never Sent', description => 'x',
+    objectives => [], rewards => [], max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 10, 100),
+    mission => $mission,
+    on => [ { body_id => 10, building_id => 100 } ],
+    class => 'other',
+  };
+  handle_fleet_shortfall($entry, 'No Probe has arrived at Sol (10,-20) recently.',
+                         { %ships_by_body });
+
+  my @sends = $client->calls_for('send_ship');
+  is(scalar @sends, 1, 'the server-named target gets a ship with no prior send');
+  is($sends[0][1], 11, 'sent from the body holding the docked probe');
+
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
+subtest 'a 1013 shortfall waits for a ship already in transit' => sub {
+  plan tests => 1;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  reset_star_db();
+  %transporter_for = ();
+  %trade_for = ();
+  %ports_for = ();
+  %excluded = ();
+  %yards_for = ();
+  %body_name = (10 => 'Alpha');
+  %body_coords = (10 => [0, 0]);
+  %ships_by_body = (10 => [
+    { id => 12, name => 'Probe', type => 'probe', task => 'Travelling',
+      to => { name => 'Sol', x => 10, y => -20 } },
+  ]);
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    send_ship => sub {
+      my ($self, $ship_id, $target) = @_;
+      return { ship => { id => $ship_id, date_arrives => future_stamp(time() + 7200) } };
+    },
+  });
+
+  my $mission = {
+    id => 36, name => 'In Transit', description => 'x',
+    objectives => [], rewards => [], max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 10, 100),
+    mission => $mission,
+    on => [ { body_id => 10, building_id => 100 } ],
+    class => 'other',
+  };
+  handle_fleet_shortfall($entry, 'No Probe has arrived at Sol (10,-20) recently.',
+                         { %ships_by_body });
+
+  is(scalar $client->calls_for('send_ship'), 0, 'no duplicate send while one is in flight');
+
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
+subtest 'a 1013 shortfall resends after a passed ETA' => sub {
+  plan tests => 1;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  reset_star_db();
+  %transporter_for = ();
+  %trade_for = ();
+  %ports_for = ();
+  %excluded = ();
+  %yards_for = ();
+  %body_name = (10 => 'Alpha');
+  %body_coords = (10 => [0, 0]);
+  %ships_by_body = (10 => [
+    { id => 11, name => 'Probe', type => 'probe', task => 'Docked',
+      speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 },
+  ]);
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    send_ship => sub {
+      my ($self, $ship_id, $target) = @_;
+      return { ship => { id => $ship_id, date_arrives => future_stamp(time() + 7200) } };
+    },
+  });
+
+  my $mission = {
+    id => 37, name => 'Stale Arrival', description => 'x',
+    objectives => [], rewards => [], max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 10, 100),
+    mission => $mission,
+    on => [ { body_id => 10, building_id => 100 } ],
+    class => 'other',
+  };
+  record_action($entry->{rec}, { action => 'send', ship_type => 'probe',
+                                x => 10, y => -20, eta => time() - 100, result => 'ok' });
+  handle_fleet_shortfall($entry, 'No Probe has arrived at Sol (10,-20) recently.',
+                         { %ships_by_body });
+
+  is(scalar $client->calls_for('send_ship'), 1, 'a passed-ETA arrival is resent');
+
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
+subtest 'missing ship blockers are reported once per type per run' => sub {
+  plan tests => 3;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  reset_star_db();
+  %transporter_for = ();
+  %trade_for = ();
+  %ports_for = ();
+  %excluded = ();
+  %body_name = (10 => 'Alpha');
+  %body_coords = (10 => [0, 0]);
+  %ships_by_body = (10 => []);
+  %yards_for = (10 => [500]);
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    body_status => { happiness => 1000 },
+    trade_stored_resources => { resources => {} },
+    yard_buildable => { buildable => { probe => { can => 1 } } },
+  });
+
+  my $mission = {
+    id => 38, name => 'Two Probes', description => 'x',
+    objectives => [ '1 Send Probe to Sol (10,-20).', '1 Send Probe to Luna (30,-40).' ],
+    rewards => ['1 Lost City of Tyleon (A) level 1 plan'],
+    max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 10, 100),
+    mission => $mission,
+    on => [ { body_id => 10, building_id => 100 } ],
+    class => 'lcot',
+  };
+  fulfill_missions([$entry], { 10 => { plans => [] } });
+
+  is(scalar $client->calls_for('yard_buildable'), 1,
+     'one buildability sweep per ship type per run');
+  my @blockers = grep { $_->{action} eq 'blocker'
+                        && ($_->{note} // '') =~ /no docked probe anywhere/ }
+                      @{$entry->{rec}{actions}};
+  is(scalar @blockers, 2, 'each unmet movement still records its blocker');
+  like($blockers[0]{note}, qr/shipbuild probe/, 'the note suggests a queue line');
+
+  %yards_for = ();
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
 subtest 'a sent ship counts as in transit for duplicate movements' => sub {
   plan tests => 3;
   my $saved = save_transmute_state();
@@ -1681,14 +2031,16 @@ subtest 'a sent ship counts as in transit for duplicate movements' => sub {
   %body_coords = %$saved_coords;
 };
 
-subtest 'transfers mark the moved ship in flight at the source' => sub {
-  plan tests => 5;
+subtest 'transfers push trade ships with token cargo' => sub {
+  my %trade_types = Client::trade_ship_types();
+  plan skip_all => 'no local lacuna_server clone for trade ship types' unless %trade_types;
+  plan tests => 6;
   my $saved = save_transmute_state();
   my $saved_coords = { %body_coords };
   $noaction = 0;
   $missions_dir = tempdir(CLEANUP => 1);
   %transporter_for = ();
-  %trade_for = ();
+  %trade_for = (10 => 501);
   %ports_for = (20 => [10]);
   %excluded = ();
   %body_name = (10 => 'Source', 20 => 'Anchor');
@@ -1706,10 +2058,7 @@ subtest 'transfers mark the moved ship in flight at the source' => sub {
     body_status => { happiness => 1000 },
     trade_stored_resources => { resources => {} },
     port_all_ships => { ships => [] },
-    send_ship => sub {
-      my ($self, $ship_id, $target) = @_;
-      return { ship => { id => $ship_id, date_arrives => future_stamp(time() + 7200) } };
-    },
+    trade_push => { ship => { date_arrives => future_stamp(time() + 7200) } },
   });
 
   my $objective = '1 Dory (speed >= 1, stealth >= 0, hold size >= 100, combat >= 0, berth >= 1)';
@@ -1732,16 +2081,138 @@ subtest 'transfers mark the moved ship in flight at the source' => sub {
   my $entry2 = $entry_for->(42);
   fulfill_missions([$entry1, $entry2], { 10 => { plans => [] }, 20 => { plans => [] } });
 
-  my @sends = $client->calls_for('send_ship');
-  is(scalar @sends, 2, 'one transfer send per mission');
-  is_deeply([ sort { $a <=> $b } map { $_->[1] } @sends ], [21, 22],
+  is(scalar $client->calls_for('send_ship'), 0,
+     'transfers never use the space port send command');
+  my @pushes = $client->calls_for('trade_push');
+  is(scalar @pushes, 2, 'one trade push per mission');
+  is_deeply([ map { [ $_->[1], $_->[2], $_->[3], $_->[4] ] } @pushes ],
+            [ [501, 20, [{ type => 'water', quantity => 1 }], { ship_id => 21, stay => 1 }],
+              [501, 20, [{ type => 'water', quantity => 1 }], { ship_id => 22, stay => 1 }] ],
+            'each dory pushes a token cargo of its own and stays at the anchor');
+  is_deeply([ sort { $a <=> $b } map { $_->[4]{ship_id} } @pushes ], [21, 22],
             'the second mission takes the other docked dory, not the one in flight');
-  is_deeply([ map { $_->[2] } @sends ], [{ body_id => 20 }, { body_id => 20 }],
-            'transfers target the anchor body');
   is(scalar(grep { ($_->{task} || '') eq 'Travelling' } @{$ships_by_body{10}}), 2,
      'transferred ships leave the docked snapshot');
   is(scalar $client->calls_for('mission_complete'), 0,
      'completion deferred until the transfers arrive');
+
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
+subtest 'non-trade ships ride as cargo on trade ships' => sub {
+  my %trade_types = Client::trade_ship_types();
+  plan skip_all => 'no local lacuna_server clone for trade ship types' unless %trade_types;
+  plan tests => 6;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  %transporter_for = ();
+  %trade_for = (10 => 501);
+  %ports_for = (20 => [10]);
+  %excluded = ();
+  %body_name = (10 => 'Source', 20 => 'Anchor');
+  my ($trade_type) = sort keys %trade_types;
+  %ships_by_body = (
+    10 => [
+      { id => 31, name => 'Scanner', type => 'scanner', task => 'Docked',
+        speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 },
+      { id => 32, name => 'Hauler', type => $trade_type, task => 'Docked',
+        speed => 100, stealth => 0, hold_size => 100000, combat => 0, berth_level => 1 },
+    ],
+    20 => [],
+  );
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    body_status => { happiness => 1000 },
+    trade_stored_resources => { resources => {} },
+    port_all_ships => { ships => [] },
+    trade_push => { ship => { date_arrives => future_stamp(time() + 7200) } },
+  });
+
+  my $mission = {
+    id => 61, name => 'Scanner Shuttle', description => 'x',
+    objectives => [ '1 Scanner (speed >= 1, stealth >= 0, hold size >= 0, combat >= 0, berth >= 1)' ],
+    rewards => ['1 Lost City of Tyleon (A) level 1 plan'],
+    max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 20, 200),
+    mission => $mission,
+    on => [ { body_id => 20, building_id => 200 } ],
+    class => 'lcot',
+  };
+  fulfill_missions([$entry], { 10 => { plans => [] }, 20 => { plans => [] } });
+
+  is(scalar $client->calls_for('send_ship'), 0, 'no space port send for the relocation');
+  my @pushes = $client->calls_for('trade_push');
+  is(scalar @pushes, 1, 'one trade push carries the scanner');
+  is_deeply($pushes[0][3], [ { type => 'ship', ship_id => 31 } ],
+            'the scanner rides as cargo taking 50000 hold space');
+  is_deeply($pushes[0][4], { ship_id => 32, stay => 0 },
+            'the hauling trade ship returns home');
+  is(scalar(grep { ($_->{task} || '') eq 'Travelling' } @{$ships_by_body{10}}), 2,
+     'scanner and hauler both leave the docked snapshot');
+  is(scalar $client->calls_for('mission_complete'), 0,
+     'completion deferred until the scanner arrives');
+
+  restore_transmute_state($saved);
+  %body_coords = %$saved_coords;
+};
+
+subtest 'carried ships strand without a 50k hold carrier' => sub {
+  my %trade_types = Client::trade_ship_types();
+  plan skip_all => 'no local lacuna_server clone for trade ship types' unless %trade_types;
+  plan tests => 3;
+  my $saved = save_transmute_state();
+  my $saved_coords = { %body_coords };
+  $noaction = 0;
+  $missions_dir = tempdir(CLEANUP => 1);
+  %transporter_for = ();
+  %trade_for = (10 => 501);
+  %ports_for = (20 => [10]);
+  %excluded = ();
+  %body_name = (10 => 'Source', 20 => 'Anchor');
+  %ships_by_body = (
+    10 => [
+      { id => 31, name => 'Scanner', type => 'scanner', task => 'Docked',
+        speed => 100, stealth => 0, hold_size => 0, combat => 0, berth_level => 1 },
+      { id => 33, name => 'Dory', type => 'dory', task => 'Docked',
+        speed => 100, stealth => 0, hold_size => 400, combat => 0, berth_level => 1 },
+    ],
+    20 => [],
+  );
+  $client = FakeClient->new(responses => {
+    empire_status => { essentia => 100 },
+    body_status => { happiness => 1000 },
+    trade_stored_resources => { resources => {} },
+    port_all_ships => { ships => [] },
+    trade_push => { ship => { date_arrives => future_stamp(time() + 7200) } },
+  });
+
+  my $mission = {
+    id => 71, name => 'Scanner Stranded', description => 'x',
+    objectives => [ '1 Scanner (speed >= 1, stealth >= 0, hold size >= 0, combat >= 0, berth >= 1)' ],
+    rewards => ['1 Lost City of Tyleon (A) level 1 plan'],
+    max_university_level => 20, date_posted => 'y',
+  };
+  my $entry = {
+    rec => record_instance($missions_dir, $mission, 20, 200),
+    mission => $mission,
+    on => [ { body_id => 20, building_id => 200 } ],
+    class => 'lcot',
+  };
+  fulfill_missions([$entry], { 10 => { plans => [] }, 20 => { plans => [] } });
+
+  is(scalar $client->calls_for('trade_push'), 0,
+     'no push without a carrier big enough to hold a ship');
+  my ($stranded) = grep { $_->{action} eq 'transfer'
+                          && ($_->{result} // '') =~ /no docked trade ship with 50000/ }
+                        @{$entry->{rec}{actions}};
+  ok($stranded, 'stranding recorded for diagnosis');
+  is(scalar(grep { ($_->{task} || '') eq 'Travelling' } @{$ships_by_body{10}}), 0,
+     'nothing leaves without a carrier');
 
   restore_transmute_state($saved);
   %body_coords = %$saved_coords;

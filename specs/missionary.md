@@ -415,11 +415,22 @@ may be shipped there and a completion would strand the reward:
   below mission-critical balances).
 - Docked-ship objectives: count anchor-body docked ships meeting the stat
   minimums (`port_all_ships`); check free port slots (2 x sum of port
-  levels). Shortfall -> transfer qualifying docked ships from other
-  colonies (`send_ship(id, { body_id => anchor_id })`), slot permitting
-  and never from or to excluded bodies; record ETAs (ships must be docked
-  at completion). Still short -> hard blocker for transmutation, entry in
-  the aggregated line, plus the live buildability note as above.
+  levels). Shortfall -> relocate qualifying docked ships from other
+  colonies via the source body's Trade Ministry (`trade/push_items`), slot
+  permitting, never from or to excluded bodies, and never through the
+  Space Port: the live server rejects `send_ship` for trade ships with
+  1009 ("Use the push feature in the Trade Ministry to send this ship to
+  another planet"), so a trade ship (any CargoExchange type: dory,
+  smuggler ship, cargo ship, etc.) pushes itself with a token cargo (1
+  unit of the body's best-stored resource; push_items refuses an empty
+  hold) and `stay => 1`, while every other ship type rides as cargo
+  (`{ type => 'ship', ship_id }`, 50000 hold space per ship) on a docked
+  trade ship with room to spare, whose carrier returns home
+  (`stay => 0`). Record ETAs (ships must be docked at completion). No
+  source Trade Ministry, or no 50k-hold carrier for a non-trade ship ->
+  the relocation is skipped with a `blocker`-tagged note. Still short ->
+  hard blocker for transmutation, entry in the aggregated line, plus the
+  live buildability note as above.
   Once the count is satisfied, run the protective-renaming pass (7a) so
   the hand-in cannot consume better ships than the mission needs.
 - Glyphs: `glyph_list(anchor)` per type; shortfall -> push glyph cargo from

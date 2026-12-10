@@ -9,12 +9,14 @@ BEGIN {
 
 use Carp;
 use Client;
+use DBI;
 use Exception::Class;
 use File::Path qw(make_path);
 use File::Spec;
 use Getopt::Long;
 use JSON::XS ();
 use List::Util qw(first max min sum);
+use POSIX qw(strftime);
 
 autoflush STDOUT 1;
 autoflush STDERR 1;
@@ -59,6 +61,21 @@ our %yards_for;
 our %body_coords;
 our $sst_body_id;
 
+our $db_file = "stars.db";
+our $star_db;
+our $star_db_failed = 0;
+# The server counts a fleet's arrival on a target for 30 days (the note_arrival
+# cache TTL in lacuna_server's Fleet.pm), which is how long a "recently
+# probed/scanned" target stays mission-completable without a new send.
+our $recent_arrival_window = 30 * 86400;
+# The live server rejects spaceport send_ship for trade ships (1009, "Use the
+# push feature in the Trade Ministry..."), so relocations go through the Trade
+# Ministry: trade ships push themselves with a token cargo (push_items refuses
+# an empty hold), and every other ship type rides as cargo, taking up this much
+# hold space per ship.
+our $ship_cargo_space = 50000;
+our %missing_ship_reported;
+
 sub usage {
   print <<"END";
 Usage: $0 [--body Name] [options]
@@ -75,6 +92,8 @@ Usage: $0 [--body Name] [options]
   --keep           LCOT copies retained before selling surplus (default 6)
   --list-at        SST ask price per surplus plan copy (default 20)
   --stored-ttl     Minutes to trust cached stored resources (default 30)
+  --db             Star database used to skip sends to recently probed or
+                   scanned targets (default stars.db)
   --exclude-body / -x
                    Body excluded from all logistics (repeatable); missions
                    vended there are record-only (default: none)
@@ -122,6 +141,7 @@ sub parse_args {
     "keep=i"            => \$copies_keep,
     "list-at=i"         => \$list_at,
     "stored-ttl=i"      => \$stored_ttl,
+    "db=s"              => \$db_file,
     "exclude-body|x=s"  => \@exclude_body_names,
   ) or die "Try '$0 --help' for usage.\n";
   usage() and exit 0 if $help;
@@ -1431,6 +1451,60 @@ sub nearest_body_with_docked {
   return ($best_body, $best_ship);
 }
 
+sub open_star_db {
+  return $star_db if $star_db;
+  return if $star_db_failed;
+  if (-f $db_file) {
+    my $dbh = eval {
+      DBI->connect("dbi:SQLite:dbname=$db_file", undef, undef,
+                   { RaiseError => 0, PrintError => 0 });
+    };
+    if ($dbh) {
+      $star_db = $dbh;
+      return $star_db;
+    }
+  }
+  $star_db_failed = 1;
+  emit("star database $db_file unavailable; sending without the recently-probed check", "db");
+  return;
+}
+
+# Whether stars.db says a ship of this movement's type already arrived at its
+# target recently enough for the server to count it.  Star targets use the
+# probe data that a probe arrival ingests (orbitals.last_checked); body targets
+# use the scanner arrival mails that "star_db_util.pl --scan-mail" records
+# (orbitals.last_scanned).
+sub recently_probed_or_scanned_in_db {
+  my $mv = shift;
+  my $dbh = open_star_db() or return;
+  my $cutoff = strftime('%Y-%m-%d %H:%M:%S', gmtime(time() - $recent_arrival_window));
+  my ($star_id) = $dbh->selectrow_array(
+    q{select id from stars where x = ? and y = ?}, {}, $mv->{x}, $mv->{y});
+  if (defined $star_id) {
+    return unless ($mv->{ship_type} || '') eq 'probe';
+    my ($checked) = $dbh->selectrow_array(
+      q{select max(last_checked) from orbitals where star_id = ?}, {}, $star_id);
+    return (defined($checked) && $checked ge $cutoff) ? 1 : 0;
+  }
+  my ($scanned) = $dbh->selectrow_array(
+    q{select last_scanned from orbitals where x = ? and y = ?}, {}, $mv->{x}, $mv->{y});
+  return unless defined $scanned;
+  return unless ($mv->{ship_type} || '') eq 'scanner';
+  return $scanned ge $cutoff ? 1 : 0;
+}
+
+sub db_skip_recorded {
+  my ($rec, $mv) = @_;
+  for my $action (@{$rec->{actions} || []}) {
+    next unless ($action->{action} || '') eq 'db_skip';
+    next unless ($action->{ship_type} || '') eq ($mv->{ship_type} || '');
+    next unless defined($action->{x}) && $action->{x} == $mv->{x};
+    next unless defined($action->{y}) && $action->{y} == $mv->{y};
+    return 1;
+  }
+  return;
+}
+
 sub mark_ship_in_flight {
   my ($ship, $mv) = @_;
   $ship->{task} = 'Travelling';
@@ -1481,18 +1555,22 @@ sub send_fleet_movement {
 sub report_missing_ship_type {
   my ($type, $entry) = @_;
   my $rec = $entry->{rec};
-  my $buildable = 0;
-  for my $body_id (keys %yards_for) {
-    for my $yard_id (@{$yards_for{$body_id}}) {
-      my $yb = eval { $client->yard_buildable($yard_id) };
-      next unless $yb;
-      $buildable = 1 if $yb->{buildable}{$type} && $yb->{buildable}{$type}{can};
+  my $note = $missing_ship_reported{$type};
+  unless ($note) {
+    my $buildable = 0;
+    for my $body_id (keys %yards_for) {
+      for my $yard_id (@{$yards_for{$body_id}}) {
+        my $yb = eval { $client->yard_buildable($yard_id) };
+        next unless $yb;
+        $buildable = 1 if $yb->{buildable}{$type} && $yb->{buildable}{$type}{can};
+      }
     }
+    $note = $buildable
+      ? "no docked $type anywhere; add a 'shipbuild $type' queue line to build one"
+      : "no docked $type anywhere and it is not buildable; it must come from another mission or the exchange";
+    $missing_ship_reported{$type} = $note;
+    emit("$rec->{name}: $note", "blocker");
   }
-  my $note = $buildable
-    ? "no docked $type anywhere; add a 'shipbuild $type' queue line to build one"
-    : "no docked $type anywhere and it is not buildable; it must come from another mission or the exchange";
-  emit("$rec->{name}: $note", "blocker");
   record_action($rec, { action => 'blocker', note => $note });
   return;
 }
@@ -1574,6 +1652,45 @@ sub port_slots_free {
   return $slots - $used;
 }
 
+sub token_cargo_item {
+  my $body_id = shift;
+  my $stored = $client->trade_stored_resources($body_id, stale => $stored_ttl * 60);
+  my $resources = $stored && $stored->{resources} ? $stored->{resources} : {};
+  my ($best) = sort { ($resources->{$b} || 0) <=> ($resources->{$a} || 0) || $a cmp $b }
+               keys %$resources;
+  return { type => ($best || 'water'), quantity => 1 };
+}
+
+sub transfer_push {
+  my ($entry, $from_body, $anchor_id, $items, $options, $ships, $carrier) = @_;
+  my $rec = $entry->{rec};
+  if ($noaction) {
+    record_action($rec, { action => 'transfer', ship_id => $_->{id},
+                           result => 'simulated', eta => time() + 3600 }) for @$ships;
+    mark_ship_in_flight($_) for @$ships;
+    mark_ship_in_flight($carrier) if $carrier;
+    return 'simulated';
+  }
+  my $result = eval {
+    $client->trade_push($trade_for{$from_body}, $anchor_id, $items, $options);
+  };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    my $error = $e->error;
+    emit("transfer push to " . body_label($anchor_id) . ": $error", "transfer");
+    record_action($rec, { action => 'transfer', ship_id => $_->{id},
+                          result => "error: $error" }) for @$ships;
+    return '';
+  }
+  die $@ if $@;
+  my $fleet = ($result || {})->{ship} || ($result || {})->{fleet} || {};
+  my $eta = Client::parse_time($fleet->{date_arrives}) || (time() + 3600);
+  record_action($rec, { action => 'transfer', ship_id => $_->{id},
+                        result => 'ok', eta => $eta }) for @$ships;
+  mark_ship_in_flight($_) for @$ships;
+  mark_ship_in_flight($carrier) if $carrier;
+  return 'pushed';
+}
+
 sub transfer_ships {
   my ($entry, $specs, $anchor_id, $ships_by_body, $body_ids) = @_;
   my $rec = $entry->{rec};
@@ -1585,44 +1702,77 @@ sub transfer_ships {
   my $short  = $need - $have;
   my $free   = port_slots_free($anchor_id, $ships_by_body);
   my $slots  = max(0, min($short, $free));
+  my %trade_types = Client::trade_ship_types();
   my $moved = 0;
   for my $body_id (@$body_ids) {
     last if $slots <= 0;
     next unless $body_id != $anchor_id;
     next if $excluded{$body_id};
+    next unless $trade_for{$body_id};
     my @spare = grep {
       ($_->{task} || '') eq 'Docked'
-    } @{$ships_by_body->{$body_id} || []};
-    my $used_elsewhere = {};
+    } @{$ships_by_body{$body_id} || []};
+    my (%selected, @self_fly, @carried);
     for my $spec (@$specs) {
       for my $ship (@spare) {
-        last if $slots <= 0;
+        last if @self_fly + @carried >= $slots;
         next unless ship_meets_spec($ship, $spec);
-        next if $used_elsewhere->{$ship->{id}};
-        $used_elsewhere->{$ship->{id}} = 1;
-        emit("transferring $ship->{type} $ship->{id} from " . body_label($body_id)
-             . " to anchor " . body_label($anchor_id));
-        if ($noaction) {
-          record_action($rec, { action => 'transfer', ship_id => $ship->{id},
-                                 result => 'simulated', eta => time() + 3600 });
-          mark_ship_in_flight($ship);
-          $moved++;
-          $slots--;
-          next;
+        next if $selected{$ship->{id}};
+        $selected{$ship->{id}} = 1;
+        if ($trade_types{$ship->{type} || ''}) {
+          push @self_fly, $ship;
         }
-        my $result = eval { $client->send_ship($ship->{id}, { body_id => $anchor_id }) };
-        if (my $e = Exception::Class->caught('LacunaRPCException')) {
-          emit("transfer $ship->{id}: " . $e->error, "transfer");
-          next;
+        else {
+          push @carried, $ship;
         }
-        die $@ if $@;
-        my $eta = Client::parse_time($result->{ship}{date_arrives}) || (time() + 3600);
-        record_action($rec, { action => 'transfer', ship_id => $ship->{id},
-                              result => 'ok', eta => $eta });
-        mark_ship_in_flight($ship);
+      }
+    }
+    next unless @self_fly || @carried;
+    for my $ship (@self_fly) {
+      emit("transferring $ship->{type} $ship->{id} from " . body_label($body_id)
+           . " to anchor " . body_label($anchor_id));
+      my $result = transfer_push($entry, $body_id, $anchor_id,
+                                 [ token_cargo_item($body_id) ],
+                                 { ship_id => $ship->{id}, stay => 1 },
+                                 [ $ship ]);
+      if ($result) {
         $moved++;
         $slots--;
       }
+    }
+    next unless @carried;
+    my @carriers = map { [ $_, int(($_->{hold_size} || 0) / $ship_cargo_space) ] }
+                   grep { !$selected{$_->{id}}
+                          && ($_->{hold_size} || 0) >= $ship_cargo_space }
+                   sort { ($b->{hold_size} || 0) <=> ($a->{hold_size} || 0) }
+                   grep { $trade_types{$_->{type} || ''} } @spare;
+    while (@carried) {
+      my $pair = shift @carriers;
+      last unless $pair;
+      my ($carrier, $capacity) = @$pair;
+      my @batch = splice(@carried, 0, $capacity);
+      emit("carrying " . join(", ", map { "$_->{type} $_->{id}" } @batch)
+           . " from " . body_label($body_id) . " to anchor " . body_label($anchor_id)
+           . " on $carrier->{type} $carrier->{id}");
+      my $result = transfer_push($entry, $body_id, $anchor_id,
+                                 [ map { { type => 'ship', ship_id => $_->{id} } } @batch ],
+                                 { ship_id => $carrier->{id}, stay => 0 },
+                                 \@batch, $carrier);
+      if ($result) {
+        $moved++;
+        $slots -= scalar @batch;
+      }
+      else {
+        unshift @carried, @batch;
+        last;
+      }
+    }
+    if (@carried) {
+      my $note = "no docked trade ship with $ship_cargo_space hold space at "
+               . body_label($body_id) . " to carry "
+               . join(", ", map { "$_->{type} $_->{id}" } @carried);
+      emit($note, "transfer");
+      record_action($rec, { action => 'transfer', result => "error: $note" });
     }
   }
   return $moved ? 'transferred' : '';
@@ -1681,6 +1831,7 @@ sub push_cargo {
 sub fulfill_missions {
   my ($todo, $plan_lists) = @_;
   my @body_ids = sort keys %$plan_lists;
+  %missing_ship_reported = ();
   for my $body_id (@body_ids) {
     $ships_by_body{$body_id} = body_ships($body_id) unless $ships_by_body{$body_id};
   }
@@ -1715,6 +1866,16 @@ sub fulfill_missions {
       }
       if ($in_transit) {
         emit_debug("fleet movement $mv->{ship_type} -> $mv->{target_name}: already in transit");
+        next;
+      }
+      if (recently_probed_or_scanned_in_db($mv)) {
+        unless (db_skip_recorded($rec, $mv)) {
+          emit("stars.db shows a $mv->{ship_type} arrived at $mv->{target_name} within "
+               .int($recent_arrival_window / 86400)." days; not sending");
+          record_action($rec, { action => 'db_skip', ship_type => $mv->{ship_type},
+                                x => $mv->{x}, y => $mv->{y},
+                                result => 'recently_probed_or_scanned' });
+        }
         next;
       }
       my $result = send_fleet_movement($entry, $mv, \%ships_by_body);
@@ -1978,9 +2139,18 @@ sub handle_fleet_shortfall {
     y           => $4 + 0,
   };
   my $rec = $entry->{rec};
+  for my $body_id (keys %$ships_by_body) {
+    if (transit_to_target($ships_by_body->{$body_id} || [], $mv)) {
+      emit("a $mv->{ship_type} is already travelling to $mv->{target_name}; waiting for it",
+           "complete");
+      return;
+    }
+  }
   my $eta = fleet_eta_from_actions($rec, $mv);
-  return unless $eta && $eta <= time();
-  emit("resending a $mv->{ship_type} to $mv->{target_name} after a passed-ETA arrival was not counted",
+  return if $eta && $eta > time();
+  emit(($eta
+        ? "resending a $mv->{ship_type} to $mv->{target_name} after a passed-ETA arrival was not counted"
+        : "sending a $mv->{ship_type} to $mv->{target_name}; the server says no recent arrival"),
        "complete");
   send_fleet_movement($entry, $mv, $ships_by_body);
   return;

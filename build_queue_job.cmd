@@ -15,7 +15,7 @@ REM Use 100%HH% %% 100 instead of 1%HH% %% 100 so that single-digit hours
 REM (e.g. " 5" -> 105 %% 100 = 5) don't wrap around to match two-digit hours.
 set /a HHN=100%HH% %% 100
 if %MMN% LSS 5 (
-  C:\Strawberry\perl\bin\perl.exe probe_hunter.pl --zone "2|-3" --zone "3|-3" --body Overlook --body Noseeum >> "logs\probe_hunter.log" 2>&1
+  C:\Strawberry\perl\bin\perl.exe probe_hunter.pl --zone "3|-3" --body Overlook --body Confidence >> "logs\probe_hunter.log" 2>&1
     REM C:\Strawberry\perl\bin\perl.exe missionary.pl --exclude-body Noseeum >> "logs\missionary.log" 2>&1
   C:\Strawberry\perl\bin\perl.exe yardmaster.pl >> "logs\build_queue.log" 2>&1
   echo ======== trashman started %date% %time% >> "logs\trashman.log"
@@ -27,7 +27,7 @@ if %MMN% LSS 5 (
 
 if %MMN% GEQ 30 (
   if %MMN% LSS 35 (
-    C:\Strawberry\perl\bin\perl.exe probe_hunter.pl --zone "2|-3" --zone "3|-3" --body Overlook --body Noseeum >> "logs\probe_hunter.log" 2>&1
+    C:\Strawberry\perl\bin\perl.exe probe_hunter.pl --zone "3|-3" --body Overlook --body Confidence >> "logs\probe_hunter.log" 2>&1
     REM C:\Strawberry\perl\bin\perl.exe missionary.pl --exclude-body Noseeum >> "logs\missionary.log" 2>&1
   )
 )
