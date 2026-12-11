@@ -844,13 +844,97 @@ sub check_and_upgrade {
     }
 }
 
+# Bodies sit at most a couple of units from their star (2 on one axis, 1 on
+# the other) and no two stars have overlapping orbits, so the closest star
+# within this squared distance of a body's coordinates is unambiguous.
+my $STAR_CUTOFF = 25;
+
+sub closest_star_to {
+    my ($x, $y) = @_;
+    my ($id, $name, $sx, $sy) = $star_db->selectrow_array(
+        # CAST(? AS NUMERIC): DBD::SQLite binds params as TEXT, which would
+        # otherwise lose to numeric values in SQLite's type ordering.
+        q{select id, name, x, y from stars
+          where (x - ?) * (x - ?) + (y - ?) * (y - ?) <= CAST(? AS NUMERIC)
+          order by (x - ?) * (x - ?) + (y - ?) * (y - ?), id asc limit 1},
+        {}, $x, $x, $y, $y, $STAR_CUTOFF, $x, $x, $y, $y);
+    return unless defined $sx;
+    return { id => $id, name => $name, x => $sx, y => $sy };
+}
+
+sub planet_coords {
+    my ($body_id) = @_;
+    my $result = eval { $client->body_buildings($body_id) };
+    return unless $result;
+    my $body = $result->{status} && $result->{status}{body};
+    return unless $body && defined $body->{x} && defined $body->{y};
+    return [$body->{x}, $body->{y}];
+}
+
+# A scan mail whose target has no orbitals row is kept in the inbox until the
+# system has been probed and ingested.  Close the loop proactively: send a
+# probe to the system's star so the next --fetch ingest creates the row that
+# lets a later run record the very scan the mail reports.
+sub send_ingest_probe {
+    my ($x, $y, $body_name, $sent_href) = @_;
+    my $star = closest_star_to($x, $y);
+    unless ($star) {
+        output("no star within " . int(sqrt($STAR_CUTOFF))
+             . " of ($x,$y) in the star db; cannot pick an ingest probe target\n");
+        return;
+    }
+    return if $sent_href->{"$star->{x},$star->{y}"}++;
+    my $empire = $client->empire_status;
+    my %planets = map { $empire->{planets}{$_}, $_ } keys %{$empire->{planets}};
+    my ($best_body, $best_ship, $best_dist);
+    for my $body_id (values %planets) {
+        my $ships = eval { $client->port_all_ships($body_id) };
+        next unless $ships;
+        for my $ship (@{$ships->{ships} || []}) {
+            next unless ($ship->{type} || '') eq 'probe';
+            if (($ship->{task} || '') eq 'Travelling') {
+                my $to = $ship->{to} or next;
+                return if ($to->{x} || 0) == $star->{x} && ($to->{y} || 0) == $star->{y};
+            }
+            next unless ($ship->{task} || '') eq 'Docked';
+            my $coords = planet_coords($body_id);
+            next unless $coords;
+            my $dist = ($coords->[0] - $star->{x}) ** 2 + ($coords->[1] - $star->{y}) ** 2;
+            if (!defined($best_dist) || $dist < $best_dist) {
+                $best_body = $body_id;
+                $best_ship = $ship;
+                $best_dist = $dist;
+            }
+        }
+    }
+    unless ($best_ship) {
+        output("no docked probe available to ingest $star->{name} ($star->{x},$star->{y}); probe_hunter will restock\n");
+        return;
+    }
+    if ($opts{noaction}) {
+        output("(noaction) would send a probe to $star->{name} ($star->{x},$star->{y}) from $planets{$best_body}\n");
+        return;
+    }
+    my $result = eval { $client->send_ship($best_ship->{id}, { x => $star->{x}, y => $star->{y} }) };
+    unless ($result) {
+        output("couldn't send a probe to $star->{name} ($star->{x},$star->{y}): $@\n");
+        return;
+    }
+    my $eta = Client::parse_time($result->{ship}{date_arrives});
+    output("sent a probe to $star->{name} ($star->{x},$star->{y}) from $planets{$best_body}"
+         . ($eta ? ", arriving " . Client::format_time($eta) : "")
+         . ", so a later run records the scan of $body_name\n");
+    return;
+}
+
 sub scan_mail_mode {
     my $ok = eval { $star_db->do('select last_scanned from orbitals limit 1'); 1 };
     unless ($ok) {
         die "Database is missing orbitals.last_scanned; run with --upgrade first\n";
     }
 
-    my ($updated, $trashed, $unrecorded, $passes) = (0, 0, 0, 0);
+    my ($updated, $trashed, $unrecorded, $stale, $passes) = (0, 0, 0, 0, 0);
+    my %probe_sent;
     while ($passes++ < 50) {
         my $inbox = $client->mail_inbox({ page_number => 1 });
         my @matches;
@@ -875,23 +959,36 @@ sub scan_mail_mode {
                 next;
             }
             my $stamp = strftime('%Y-%m-%d %H:%M:%S', gmtime($when));
+            # A scan whose target has no orbitals row cannot be recorded, and
+            # the mail is the only record that the scan ever happened.  Keep it:
+            # once a probe ingest creates the row, a later run records the scan
+            # from this very mail.  Only recorded (or already-superseded) scans
+            # are trashed, so nothing unrecorded is ever lost to the trash.
+            my ($exists) = $star_db->selectrow_array(
+                q{select 1 from orbitals where x = ? and y = ?}, {}, $x, $y);
+            if (!$exists) {
+                $unrecorded++;
+                output("scan of $name ($x,$y) at $stamp has no orbitals row; leaving the mail in the inbox\n");
+                send_ingest_probe($x, $y, $name, \%probe_sent);
+                next;
+            }
             if ($opts{noaction}) {
-                output("(noaction) scan of $name ($x,$y) at $stamp\n");
+                output("(noaction) would record scan of $name ($x,$y) at $stamp\n");
                 push @trash_ids, $message->{id};
                 next;
             }
-            my $rows = $star_db->do(
+            # DBI's do() returns "0E0" (zero-but-true) when an update matches
+            # no rows; numify so the stale branch is reachable.
+            my $rows = ($star_db->do(
                 q{update orbitals set last_scanned = ? where x = ? and y = ?
                   and (last_scanned is null or last_scanned < ?)},
-                {}, $stamp, $x, $y, $stamp);
-            $updated += $rows;
-            if (!$rows) {
-                my ($exists) = $star_db->selectrow_array(
-                    q{select 1 from orbitals where x = ? and y = ?}, {}, $x, $y);
-                if (!$exists) {
-                    $unrecorded++;
-                    output("scan of $name ($x,$y) at $stamp has no orbitals row; not recorded\n");
-                }
+                {}, $stamp, $x, $y, $stamp) || 0) + 0;
+            if ($rows) {
+                $updated += $rows;
+            }
+            else {
+                $stale++;
+                output("scan of $name ($x,$y) at $stamp is already covered by a newer recorded scan; trashing the stale mail\n");
             }
             push @trash_ids, $message->{id};
         }
@@ -909,7 +1006,7 @@ sub scan_mail_mode {
         $trashed += scalar @{$result->{success} || []};
     }
     output(($opts{noaction} ? '(noaction) ' : '')
-           . "scan mail: recorded $updated, unrecordable $unrecorded, trashed $trashed\n");
+           . "scan mail: recorded $updated, stale $stale, unrecordable $unrecorded (mails kept in inbox), trashed $trashed\n");
     return;
 }
 
@@ -938,10 +1035,17 @@ Options:
   --scan-sectors <num>   - Scan <num> sectors around each planet. Default is 1.
                             (Each sector is a 30x30 square.)
   --scan-mail            - Read scanner arrival mails ("Scanner Results" /
-                           "Asteroid Found"), record each scan's time on the
-                           matching orbitals row, then trash the mail.
+                            "Asteroid Found"), record each scan's time on the
+                            matching orbitals row, then trash the mail. A scan
+                            whose target has no orbitals row is left in the
+                            inbox unrecorded and a probe is sent to the
+                            system's star: the mail is the only record of that
+                            scan, and a later run records it once the probe's
+                            data is ingested (run --fetch after it lands).
   --noaction             - With --scan-mail: report what would be recorded and
-                           trashed without writing to the database or trashing.
+                            trashed (and which ingest probes would be sent)
+                            without writing to the database, trashing, or
+                            sending.
 END
     exit 1;
 }

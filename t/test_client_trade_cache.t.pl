@@ -441,4 +441,36 @@ subtest 'wire format and error propagation' => sub {
   chdir $old_cwd;
 };
 
+subtest 'rpc budget halts calls at the cap' => sub {
+  plan tests => 9;
+  my ($client, $dir) = test_client();
+  $client->{session_id} = 'sess-fresh';
+  $client->{session_time} = time();
+  $client->{ua} = FakeUA->new;
+  my $old_cwd = Cwd::cwd();
+  chdir $dir;
+
+  is($client->{rpc_budget}, undef, 'no budget by default: other scripts unaffected');
+
+  $client->{rpc_budget} = 3;
+  $client->{total_calls} = 2;
+  $client->call(trade => update_supply_chain => 502, 4242, 'gold', 300);
+  is($client->{total_calls}, 3, 'calls under the cap proceed');
+  is(scalar @{$client->{ua}{posts}}, 1, 'the call reached the wire');
+
+  my $threw = eval {
+    $client->call(trade => update_supply_chain => 502, 4242, 'gold', 300);
+    0;
+  };
+  ok(!defined $threw, 'the call after the cap throws instead of posting');
+  my $e = Exception::Class->caught('LacunaRPCBudgetException');
+  ok($e, 'the budget exception is its own class');
+  unlike("$e", qr/^LacunaRPCException/, 'not an rpc error subclass, so per-call handlers let it bubble');
+  like($e->api_method, qr{^trade/update_supply_chain\z}, 'the exception names the blocked call');
+  ok(!Exception::Class->caught('LacunaRPCException'), 'not caught as a server error');
+  is(scalar @{$client->{ua}{posts}}, 1, 'nothing reaches the wire beyond the cap');
+
+  chdir $old_cwd;
+};
+
 done_testing();

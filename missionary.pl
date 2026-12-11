@@ -68,6 +68,11 @@ our $star_db_failed = 0;
 # cache TTL in lacuna_server's Fleet.pm), which is how long a "recently
 # probed/scanned" target stays mission-completable without a new send.
 our $recent_arrival_window = 30 * 86400;
+# Bodies sit at most a couple of units from their star (2 on one axis, 1 on
+# the other) and no two stars have overlapping orbits, so the closest stars.db
+# row within this squared distance is unambiguous.  Used to pair scanner and
+# surveyor sends with an ingest probe for systems stars.db has no bodies for.
+our $ingest_probe_star_cutoff = 25;
 # The live server rejects spaceport send_ship for trade ships (1009, "Use the
 # push feature in the Trade Ministry..."), so relocations go through the Trade
 # Ministry: trade ships push themselves with a token cargo (push_items refuses
@@ -75,6 +80,24 @@ our $recent_arrival_window = 30 * 86400;
 # hold space per ship.
 our $ship_cargo_space = 50000;
 our %missing_ship_reported;
+
+our $rpc_cap = 100;
+# Churning stops before the relist that would follow a list containing a
+# mission above the current band: the server lists missions ascending by
+# max_university_level, so a mission over the band proves no unskipped
+# in-band (LCOT) missions remain behind the visible window.
+our $mission_band_max = 10;
+# RPCs held back from churning so the fulfill pass can still dispatch
+# logistics for the missions already uncovered.
+our $churn_budget_floor = 25;
+our $fulfill_budget_floor = 5;
+our $churn_round_cap = 14;
+# Per-run tallies keyed on the result word of each mission's log line
+# (skipped, completed, waiting, ...) plus actions for the summary.
+our %run_tally;
+our %line_emitted;
+our %completed_on;
+our %vended_objectives;
 
 sub usage {
   print <<"END";
@@ -94,6 +117,7 @@ Usage: $0 [--body Name] [options]
   --stored-ttl     Minutes to trust cached stored resources (default 30)
   --db             Star database used to skip sends to recently probed or
                    scanned targets (default stars.db)
+  --rpc-cap        Maximum RPC calls per run, login included (default 100)
   --exclude-body / -x
                    Body excluded from all logistics (repeatable); missions
                    vended there are record-only (default: none)
@@ -121,6 +145,54 @@ sub emit_debug {
   }
 }
 
+sub mission_band_for {
+  my $tech_level = shift // 0;
+  return 10 if $tech_level <= 0;
+  return int(($tech_level - 1) / 10) * 10 + 10;
+}
+
+sub rpc_used {
+  return ($client && $client->{total_calls}) || 0;
+}
+
+sub rpc_remaining {
+  return $rpc_cap - rpc_used();
+}
+
+sub add_mission_action {
+  my ($entry, $token, $count) = @_;
+  my $actions = $entry->{action_counts} ||= {};
+  $actions->{$token} += $count || 1;
+  return;
+}
+
+# The single routine-visibility line per mission: planet, title, id, the
+# aggregated actions taken this run, and the result.  Guarded so a mission
+# id logs at most one line per run no matter how many code paths touch it.
+sub mission_line {
+  my ($entry, $result, $detail) = @_;
+  my $rec = $entry->{rec};
+  return if $line_emitted{$rec->{id}}++;
+  $run_tally{$result}++;
+  my $anchor_id = $entry->{on} && @{$entry->{on}} ? $entry->{on}[0]{body_id} : undef;
+  my $planet = defined($anchor_id) ? ($body_name{$anchor_id} || $anchor_id) : '?';
+  my @actions;
+  my $counts = $entry->{action_counts} || {};
+  for my $token (sort keys %$counts) {
+    my ($verb, $noun) = split / /, $token, 2;
+    $noun //= '';
+    $noun .= 's' if $counts->{$token} != 1 && $noun !~ /s\z/;
+    push @actions, "$verb " . $counts->{$token} . " $noun";
+  }
+  my $action_str = @actions ? join(", ", @actions) . " " : "";
+  my $detail_str = defined($detail) && length($detail) ? " ($detail)" : "";
+  # The planet is part of the message, so suppress emit's body prefix.
+  local $current_body_name;
+  $current_body_name = undef;
+  emit("$planet: $rec->{name} (id $rec->{id}): $action_str-> $result$detail_str");
+  return;
+}
+
 sub body_label {
   my $id = shift // '';
   return $id unless $id =~ /^\d+\z/;
@@ -131,7 +203,7 @@ sub parse_args {
   GetOptions(
     "config=s"          => \$config_name,
     "body|b=s"          => \@body_names,
-    "debug+"            => \$debug,
+    "debug|d+"          => \$debug,
     "noaction|n+"       => \$noaction,
     "quiet"             => \$quiet,
     "help"              => \$help,
@@ -142,6 +214,7 @@ sub parse_args {
     "list-at=i"         => \$list_at,
     "stored-ttl=i"      => \$stored_ttl,
     "db=s"              => \$db_file,
+    "rpc-cap=i"         => \$rpc_cap,
     "exclude-body|x=s"  => \@exclude_body_names,
   ) or die "Try '$0 --help' for usage.\n";
   usage() and exit 0 if $help;
@@ -715,11 +788,16 @@ sub online_run {
   my @mcs = locate_mission_commands(\@body_ids);
   emit("no Mission Command on any body; nothing to do"), return unless @mcs;
 
+  %run_tally = ();
+  %line_emitted = ();
+  %vended_objectives = ();
+  %completed_on = ();
+  $mission_band_max = mission_band_for($status->{tech_level});
+  emit_debug("mission band max $mission_band_max (tech level "
+             . (defined $status->{tech_level} ? $status->{tech_level} : '?') . ")");
+
   %ships_by_body = map { $_ => body_ships($_) } @body_ids;
   sync_and_report_arrivals(\@body_ids);
-
-  my ($vended, $fresh_by_building) = vend_and_record(\@mcs);
-  retire_from_lists($vended, $fresh_by_building);
 
   my %plan_lists = fetch_plan_lists(\@body_ids);
   my $holdings   = lcot_holdings_from_plans(\%plan_lists);
@@ -728,35 +806,54 @@ sub online_run {
   my @outstanding = outstanding_letters($holdings, $copies_goal);
   emit_debug("LCOT holdings", $holdings);
 
-  my $needed = needed_set_from_vended($vended);
+  my $needed = needed_set_from_records();
   $essentia_floor = compute_essentia_floor($needed, $essentia_floor_override || 20);
 
-  my $prioritized = prioritized_objectives($vended);
+  my $prioritized = prioritized_objectives({});
   $prioritized_specs = $prioritized->{ships};
   my $rates = empire_resource_rates(\@body_ids);
   my @yard_ids = map { @{$_ || []} } values %yards_for;
   my $context = {
-    prioritized_consumed  => $prioritized->{resources},
+    prioritized_consumed   => $prioritized->{resources},
     prioritized_ship_specs => $prioritized->{ships},
-    rates                 => $rates,
-    yard_buildable        => yard_buildable_data(\@yard_ids, $rates),
+    rates                  => $rates,
+    yard_buildable         => yard_buildable_data(\@yard_ids, $rates),
   };
 
-  my @work = classify_vended($vended, $needed, \@outstanding, $context);
-  refresh_classifications($needed, \@outstanding, $context);
-  skip_useless($context, @work);
-  my @todo = grep { ($_->{class} eq 'lcot' || $_->{class} eq 'useful')
-                   && ($_->{rec}{status} || 'active') eq 'active' } @work;
-  @todo = sort { $a->{rec}{priority} <=> $b->{rec}{priority} } @todo;
-  fulfill_missions(\@todo, \%plan_lists);
+  my ($vended, $fresh_by_building)
+    = churn_missions(\@mcs, $needed, $prioritized, $context, \@outstanding);
+  retire_from_lists($vended, $fresh_by_building);
+  classify_and_fulfill($vended, $needed, $context, \@outstanding, \%plan_lists);
 
+  if (%completed_on && !$noaction && rpc_remaining() >= $churn_budget_floor) {
+    my @completed_mcs = grep { $completed_on{$_->{body_id}} } @mcs;
+    my ($vended_more, $fresh_more)
+      = churn_missions(\@completed_mcs, $needed, $prioritized, $context, \@outstanding);
+    @$vended{keys %$vended_more} = values %$vended_more;
+    $fresh_by_building->{$_} = $fresh_more->{$_} for keys %$fresh_more;
+    classify_and_fulfill($vended, $needed, $context, \@outstanding, \%plan_lists);
+  }
+
+  emit_leftover_lines($vended);
   sst_sales($holdings, $listed, $trades_active, \%plan_lists) if $sst_body_id;
   summary($holdings);
   return;
 }
 
+sub classify_and_fulfill {
+  my ($vended, $needed, $context, $outstanding, $plan_lists) = @_;
+  my @work = classify_vended($vended, $needed, $outstanding, $context);
+  refresh_classifications($needed, $outstanding, $context);
+  my @todo = grep { ($_->{class} eq 'lcot' || $_->{class} eq 'useful')
+                    && ($_->{rec}{status} || 'active') eq 'active'
+                    && !$line_emitted{$_->{rec}{id}} } @work;
+  @todo = sort { $a->{rec}{priority} <=> $b->{rec}{priority} } @todo;
+  fulfill_missions(\@todo, $plan_lists);
+  return;
+}
+
 sub connect_client {
-  $client = Client->new(config => $config_name);
+  $client = Client->new(config => $config_name, rpc_budget => $rpc_cap);
   my $status = $client->empire_status;
   $empire_name = $status->{name};
   return $status;
@@ -826,35 +923,159 @@ sub locate_mission_commands {
   return @mcs;
 }
 
-sub vend_and_record {
-  my $mcs = shift;
-  my $vended;
+sub union_needed_into {
+  my ($needed, $items) = @_;
+  return unless $items;
+  $needed->{essentia}  = max($needed->{essentia}  || 0, $items->{essentia}  || 0);
+  $needed->{happiness} = max($needed->{happiness} || 0, $items->{happiness} || 0);
+  $needed->{resources}{$_} += ($items->{resources}{$_} || 0)
+    for keys %{$items->{resources} || {}};
+  $needed->{glyphs}{$_} += ($items->{glyphs}{$_} || 0)
+    for keys %{$items->{glyphs} || {}};
+  push @{$needed->{ships}},  @{$items->{ships} || []};
+  push @{$needed->{plans}}, @{$items->{plans} || []};
+  return;
+}
+
+sub union_prioritized_into {
+  my ($prioritized, $objectives) = @_;
+  $prioritized->{resources}{$_} = 1 for keys %{$objectives->{resources} || {}};
+  for my $spec (@{$objectives->{ships} || []}) {
+    push @{$prioritized->{ships}{$spec->{type}}}, $spec;
+  }
+  return;
+}
+
+sub mission_prioritized {
+  my $rewards = shift;
+  return 1 if grep { lcot_letter($_->{class_name}) } @{$rewards->{plans} || []};
+  return 1 if rewards_glyph_halls($rewards);
+  return 0;
+}
+
+# Per Mission Command: list the visible missions, record them, skip the
+# skippable junk, and re-list.  The loop ends when every visible slot holds a
+# mission worth keeping (nothing was skippable), when a mission above the
+# current band is visible (it prevents the next relist: the server lists
+# ascending by max_university_level, so nothing in-band can remain hidden),
+# or when the RPC budget needs conserving.
+sub churn_missions {
+  my ($mcs, $needed, $prioritized, $context, $outstanding) = @_;
+  my %vended;
   my %fresh_by_building;
+  my %outstanding = map { $_ => 1 } @{$outstanding || []};
+  # Skips are server-global for 30 days, so each mission id is skipped at most
+  # once per run no matter how many Mission Commands list it.
+  my %handled;
   for my $mc (@$mcs) {
-    my $list = eval { $client->mission_list($mc->{building_id}) };
-    if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("mission list $mc->{building_id}: " . $e->error, "vend");
-      next;
-    }
-    die $@ if $@;
-    next unless $list && $list->{missions};
-    my @missions = @{$list->{missions}};
-    $fresh_by_building{$mc->{building_id}} = [ map { $_->{id} } @missions ];
-    for my $mission (@missions) {
-      my $entry = $vended->{$mission->{id}} ||= { mission => $mission, on => [] };
-      push @{$entry->{on}}, { body_id => $mc->{body_id}, building_id => $mc->{building_id} };
-      $entry->{rec} = record_instance($missions_dir, $mission, $mc->{body_id}, $mc->{building_id});
+    $current_body_name = $body_name{$mc->{body_id}} || $mc->{body_id};
+    my $budget_stop = 0;
+    my $round = 0;
+    while ($round++ < $churn_round_cap && !$budget_stop) {
+      my $list = eval { $client->mission_list($mc->{building_id}) };
+      if (my $e = Exception::Class->caught('LacunaRPCException')) {
+        emit("mission list $mc->{building_id}: " . $e->error, "vend");
+        last;
+      }
+      if (my $e = Exception::Class->caught('LacunaRPCBudgetException')) {
+        $budget_stop = 1;
+        last;
+      }
+      die $@ if $@;
+      my @missions = $list && $list->{missions} ? @{$list->{missions}} : ();
+      last unless @missions;
+      $fresh_by_building{$mc->{building_id}} = [ map { $_->{id} } @missions ];
+      emit_debug("mc $mc->{building_id} round $round lists " . scalar(@missions));
+      my ($saw_over_band, @skippable) = (0);
+      for my $mission (@missions) {
+        if ($handled{$mission->{id}}) {
+          # Already skipped this run; a stale list (or a frozen test client)
+          # may still show it, but it must not rejoin the work set.
+          delete $vended{$mission->{id}};
+          next;
+        }
+        my $entry = $vended{$mission->{id}} ||= { mission => $mission, on => [] };
+        unless (grep { $_->{building_id} == $mc->{building_id} } @{$entry->{on}}) {
+          push @{$entry->{on}},
+            { body_id => $mc->{body_id}, building_id => $mc->{building_id} };
+        }
+        $entry->{rec} = record_instance($missions_dir, $mission, $mc->{body_id}, $mc->{building_id});
+        $saw_over_band = 1 if ($mission->{max_university_level} || 0) > $mission_band_max;
+        my $rewards    = parse_items($mission->{rewards});
+        my $objectives = parse_items($mission->{objectives});
+        if (mission_prioritized($rewards) && !$vended_objectives{$mission->{id}}) {
+          $vended_objectives{$mission->{id}} = 1;
+          union_needed_into($needed, $objectives);
+          union_prioritized_into($prioritized, $objectives);
+        }
+        my ($class, $priority, $reason, $letter)
+          = classification_for($rewards, $objectives, $needed, \%outstanding, $context);
+        my $rec = $entry->{rec};
+        $rec->{classification}        = $class;
+        $rec->{priority}              = $priority;
+        $rec->{classification_reason} = $reason;
+        $rec->{lcot_letter}           = $letter if defined $letter;
+        $entry->{class} = $class;
+        if ($class eq 'useless' && !$handled{$mission->{id}}
+            && should_skip('useless', $rewards, $objectives, $context)) {
+          push @skippable, $entry;
+        }
+      }
+      my $skipped_any = 0;
+      for my $entry (@skippable) {
+        my $mission = $entry->{mission};
+        last if $budget_stop;
+        if ($noaction) {
+          record_action($entry->{rec}, { action => 'skip', result => 'simulated' });
+          $handled{$mission->{id}} = 1;
+          mission_line($entry, 'skipped');
+          $skipped_any = 1;
+          delete $vended{$mission->{id}};
+          next;
+        }
+        last if rpc_remaining() <= $fulfill_budget_floor;
+        my $ok = eval { $client->mission_skip($mc->{building_id}, $mission->{id}); 1 };
+        if (my $e = Exception::Class->caught('LacunaRPCException')) {
+          emit("skip $mission->{id}: " . $e->error, "skip");
+          record_action($entry->{rec}, { action => 'skip', result => 'error: ' . $e->error });
+          $handled{$mission->{id}} = 1;
+          next;
+        }
+        if (my $e = Exception::Class->caught('LacunaRPCBudgetException')) {
+          $budget_stop = 1;
+          last;
+        }
+        die $@ if $@;
+        my $rec = $entry->{rec};
+        $rec->{status}          = 'skipped';
+        $rec->{status_at}       = now_stamp();
+        $rec->{status_evidence} = 'rpc:skip_mission';
+        record_action($rec, { action => 'skip', result => 'ok' });
+        write_json_file(record_path($missions_dir, $rec), $rec);
+        $handled{$mission->{id}} = 1;
+        mission_line($entry, 'skipped');
+        $skipped_any = 1;
+        delete $vended{$mission->{id}};
+      }
+      last if $budget_stop;
+      last if $noaction;
+      last if $saw_over_band;
+      last unless $skipped_any;
+      last if rpc_remaining() < $churn_budget_floor;
     }
   }
+  $current_body_name = undef;
+  return (\%vended, \%fresh_by_building);
+}
+
+sub emit_leftover_lines {
+  my $vended = shift;
   for my $id (sort keys %$vended) {
-    my $rec = $vended->{$id}{rec};
-    my @planets = map { $body_name{$_->{body_id}} || $_->{body_id} } @{$vended->{$id}{on}};
-    $current_body_name = $planets[0];
-    write_json_file(record_path($missions_dir, $rec), $rec);
-    emit("vended: $rec->{name} (id $id) [" . ($rec->{status} || 'active') . "] on "
-         . join(", ", @planets));
+    my $entry = $vended->{$id};
+    next if $line_emitted{$id};
+    mission_line($entry, 'kept');
   }
-  return ($vended, \%fresh_by_building);
+  return;
 }
 
 sub retire_from_lists {
@@ -864,7 +1085,7 @@ sub retire_from_lists {
   $current_body_name = undef;
   for my $rec (@retired) {
     write_json_file(record_path($missions_dir, $rec), $rec);
-    emit("retired from lists: $rec->{name} (id $rec->{id}) [$rec->{status_hint}]");
+    emit_debug("retired from lists: $rec->{name} (id $rec->{id}) [$rec->{status_hint}]");
   }
   return;
 }
@@ -1137,11 +1358,16 @@ sub yard_buildable_data {
     }
     die $@ if $@;
     next unless $yb && $yb->{buildable};
+    # Every listed type counts as buildable: a `can => 0` entry only means no
+    # dock or store is free at this instant, while its attributes and cost
+    # describe what the yard CAN build (a queued build starts once a dock
+    # frees).  can_now tracks the yards that could start immediately.
     for my $type (keys %{$yb->{buildable}}) {
       my $entry = $yb->{buildable}{$type};
-      next unless $entry->{can};
-      my $d = $data{$type} ||= { buildable => 0, attributes => {}, build_time => undef };
+      my $d = $data{$type} ||= { buildable => 0, can_now => 0,
+                                  attributes => {}, build_time => undef };
       $d->{buildable}++;
+      $d->{can_now}++ if $entry->{can};
       for my $stat (qw(speed stealth hold_size combat berth_level)) {
         my $value = $entry->{attributes}{$stat} // 0;
         $d->{attributes}{$stat} = $value
@@ -1253,9 +1479,9 @@ sub sync_and_report_arrivals {
       else                                                                 { $unknown++ }
     }
     $current_body_name = $body_name{$body_id} || $body_id;
-    emit(sprintf("arriving: %d known with cargo, %d known, %d unknown; next %s",
-                 $known_cargo, $known_bare, $unknown,
-                 $pending[0]{eta} ? Client::format_time($pending[0]{eta}) : '?'));
+    emit_debug(sprintf("arriving: %d known with cargo, %d known, %d unknown; next %s",
+                  $known_cargo, $known_bare, $unknown,
+                  $pending[0]{eta} ? Client::format_time($pending[0]{eta}) : '?'));
     if ($debug) {
       for my $arrival (@pending) {
         emit_debug(sprintf("  ship %s eta %s known=%d has_cargo=%d type=%s",
@@ -1271,15 +1497,9 @@ sub sync_and_report_arrivals {
   return;
 }
 
-sub needed_set_from_vended {
-  my $vended = shift;
+sub needed_set_from_records {
   my @lcot_parsed = lcot_objectives_from_files();
   my $cutoff = time() - $lookback_days * 86400;
-  for my $entry (values %$vended) {
-    my $rewards = parse_items($entry->{mission}{rewards});
-    next unless grep { lcot_letter($_->{class_name}) } @{$rewards->{plans}};
-    push @lcot_parsed, parse_items($entry->{mission}{objectives});
-  }
   for my $rec (all_records($missions_dir)) {
     my $rewards = parse_items($rec->{rewards});
     next unless grep { lcot_letter($_->{class_name}) } @{$rewards->{plans}};
@@ -1353,38 +1573,6 @@ sub refresh_classifications {
     emit_debug("reclassified $rec->{name} (id $rec->{id}): $class");
   }
   return $changed;
-}
-
-sub skip_useless {
-  my $context = shift;
-  my @work = @_;
-  for my $entry (@work) {
-    next unless $entry->{class} eq 'useless';
-    my $rec        = $entry->{rec};
-    my $objectives = parse_items($entry->{mission}{objectives});
-    my $rewards    = parse_items($entry->{mission}{rewards});
-    next unless should_skip('useless', $rewards, $objectives, $context);
-    my $on = $entry->{on}[0];
-    $current_body_name = $body_name{$on->{body_id}} || $on->{body_id};
-    emit("skipping useless: $rec->{name} (id $rec->{id})");
-    if ($noaction) {
-      record_action($rec, { action => 'skip', result => 'simulated' });
-      next;
-    }
-    my $ok = eval { $client->mission_skip($on->{building_id}, $rec->{id}); 1 };
-    if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("skip $rec->{id}: " . $e->error, "skip");
-      record_action($rec, { action => 'skip', result => 'error: ' . $e->error });
-      next;
-    }
-    die $@ if $@;
-    $rec->{status}          = 'skipped';
-    $rec->{status_at}       = now_stamp();
-    $rec->{status_evidence} = 'rpc:skip_mission';
-    record_action($rec, { action => 'skip', result => 'ok' });
-    write_json_file(record_path($missions_dir, $rec), $rec);
-  }
-  return;
 }
 
 sub record_action {
@@ -1505,6 +1693,98 @@ sub db_skip_recorded {
   return;
 }
 
+sub orbital_row_missing {
+  my ($x, $y) = @_;
+  my $dbh = open_star_db() or return;
+  my ($exists) = $dbh->selectrow_array(
+    q{select 1 from orbitals where x = ? and y = ?}, {}, $x, $y);
+  return $exists ? 0 : 1;
+}
+
+sub closest_star_to {
+  my ($x, $y) = @_;
+  my $dbh = open_star_db() or return;
+  my ($id, $name, $sx, $sy) = $dbh->selectrow_array(
+    # CAST(? AS NUMERIC): DBD::SQLite binds params as TEXT, which would
+    # otherwise lose to numeric values in SQLite's type ordering.
+    q{select id, name, x, y from stars
+      where (x - ?) * (x - ?) + (y - ?) * (y - ?) <= CAST(? AS NUMERIC)
+      order by (x - ?) * (x - ?) + (y - ?) * (y - ?), id asc limit 1},
+    {}, $x, $x, $y, $y, $ingest_probe_star_cutoff, $x, $x, $y, $y);
+  return unless defined $sx;
+  return { id => $id, name => $name, x => $sx, y => $sy };
+}
+
+sub probe_sent_for {
+  my ($rec, $star) = @_;
+  for my $action (@{$rec->{actions} || []}) {
+    next unless ($action->{action} || '') eq 'probe';
+    next unless defined($action->{x}) && $action->{x} == $star->{x};
+    next unless defined($action->{y}) && $action->{y} == $star->{y};
+    return 1;
+  }
+  return;
+}
+
+# Scanner and surveyor targets only reach stars.db after their system has
+# been probed and ingested.  Without an orbitals row the arrival mail cannot
+# be recorded by "star_db_util.pl --scan-mail", so pair the send with a probe
+# to the system's star: the probe's ingest creates the row that lets a later
+# scan-mail run record this very arrival.
+sub send_ingest_probe {
+  my ($entry, $mv, $ships_by_body) = @_;
+  my $rec = $entry->{rec};
+  return unless ($mv->{ship_type} || '') =~ /^(?:scanner|surveyor)$/;
+  return unless orbital_row_missing($mv->{x}, $mv->{y});
+  my $star = closest_star_to($mv->{x}, $mv->{y});
+  unless ($star) {
+    record_action($rec, { action => 'probe',
+                          result => 'error: no star within '
+                          . int(sqrt($ingest_probe_star_cutoff))
+                          . " of ($mv->{x},$mv->{y}) in $db_file" });
+    return;
+  }
+  my $probe_mv = { ship_type => 'probe', x => $star->{x}, y => $star->{y},
+                   target_name => $star->{name} };
+  for my $body_id (keys %$ships_by_body) {
+    return if transit_to_target($ships_by_body->{$body_id} || [], $probe_mv);
+  }
+  return if probe_sent_for($rec, $star);
+  my ($from_body, $probe) = nearest_body_with_docked($ships_by_body, $probe_mv);
+  unless ($probe) {
+    record_action($rec, { action => 'probe',
+                          result => "error: no docked probe to ingest $star->{name}" });
+    return;
+  }
+  emit_debug("sending probe to $star->{name} ($star->{x},$star->{y}) from $from_body"
+       . " so the scan of $mv->{target_name} can be recorded later");
+  if ($noaction) {
+    record_action($rec, { action => 'probe', x => $star->{x}, y => $star->{y},
+                          ship_id => $probe->{id}, result => 'simulated',
+                          eta => time() + 3600 });
+    add_mission_action($entry, 'sent probe');
+    mark_ship_in_flight($probe, $probe_mv);
+    return;
+  }
+  my $result = eval { $client->send_ship($probe->{id}, { x => $star->{x}, y => $star->{y} }) };
+  if (my $e = Exception::Class->caught('LacunaRPCException')) {
+    record_action($rec, { action => 'probe', x => $star->{x}, y => $star->{y},
+                          ship_id => $probe->{id},
+                          result => 'error: ' . $e->error });
+    return;
+  }
+  die $@ if $@;
+  my $eta = Client::parse_time($result->{ship}{date_arrives}) || (time() + 3600);
+  record_action($rec, { action => 'probe', x => $star->{x}, y => $star->{y},
+                        ship_id => $probe->{id}, star => $star->{name},
+                        result => 'ok', eta => $eta });
+  add_mission_action($entry, 'sent probe');
+  mark_ship_in_flight($probe, $probe_mv);
+  emit_debug(sprintf("sent probe %d to %s, arrives %s",
+                     $probe->{id}, $star->{name}, Client::format_time($eta)));
+  return 'sent';
+}
+
 sub mark_ship_in_flight {
   my ($ship, $mv) = @_;
   $ship->{task} = 'Travelling';
@@ -1520,19 +1800,21 @@ sub send_fleet_movement {
     report_missing_ship_type($mv->{ship_type}, $entry);
     return 'missing_ship';
   }
-  emit("sending $mv->{ship_type} to $mv->{target_name} ($mv->{x},$mv->{y}) from $from_body");
+  emit_debug("sending $mv->{ship_type} to $mv->{target_name} ($mv->{x},$mv->{y}) from $from_body");
   if ($noaction) {
     record_action($rec, {
       action => 'send', ship_type => $mv->{ship_type},
       x => $mv->{x}, y => $mv->{y}, ship_id => $ship->{id},
       result => 'simulated', eta => time() + 3600,
     });
+    add_mission_action($entry, "sent $mv->{ship_type}");
     mark_ship_in_flight($ship, $mv);
+    send_ingest_probe($entry, $mv, $ships_by_body);
     return 'simulated';
   }
   my $result = eval { $client->send_ship($ship->{id}, { x => $mv->{x}, y => $mv->{y} }) };
   if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    emit("send $mv->{ship_type} to $mv->{target_name}: " . $e->error, "send");
+    emit_debug("send $mv->{ship_type} to $mv->{target_name}: " . $e->error);
     record_action($rec, {
       action => 'send', ship_type => $mv->{ship_type}, x => $mv->{x}, y => $mv->{y},
       ship_id => $ship->{id},
@@ -1547,8 +1829,10 @@ sub send_fleet_movement {
     action => 'send', ship_type => $mv->{ship_type}, x => $mv->{x}, y => $mv->{y},
     ship_id => $ship->{id}, result => 'ok', eta => $eta,
   });
+  add_mission_action($entry, "sent $mv->{ship_type}");
   mark_ship_in_flight($ship, $mv);
-  emit(sprintf("sent ship %d, arrives %s", $ship->{id}, Client::format_time($eta)));
+  send_ingest_probe($entry, $mv, $ships_by_body);
+  emit_debug(sprintf("sent ship %d, arrives %s", $ship->{id}, Client::format_time($eta)));
   return 'sent';
 }
 
@@ -1562,14 +1846,16 @@ sub report_missing_ship_type {
       for my $yard_id (@{$yards_for{$body_id}}) {
         my $yb = eval { $client->yard_buildable($yard_id) };
         next unless $yb;
-        $buildable = 1 if $yb->{buildable}{$type} && $yb->{buildable}{$type}{can};
+        # A listed type with can => 0 (docks full right now) is still buildable;
+        # a queued build starts once a dock frees up.
+        $buildable = 1 if $yb->{buildable}{$type};
       }
     }
     $note = $buildable
       ? "no docked $type anywhere; add a 'shipbuild $type' queue line to build one"
       : "no docked $type anywhere and it is not buildable; it must come from another mission or the exchange";
     $missing_ship_reported{$type} = $note;
-    emit("$rec->{name}: $note", "blocker");
+    emit_debug("$rec->{name}: $note");
   }
   record_action($rec, { action => 'blocker', note => $note });
   return;
@@ -1618,11 +1904,12 @@ sub transmute_resource {
   return '' if $essentia - 3 < $essentia_floor;
   my $stored = anchor_stored($anchor_id);
   return '' unless ($stored->{$have_res} || 0) > $quantity;
-  emit("transmuting $quantity $have_res into $want_res on " . body_label($anchor_id)
+  emit_debug("transmuting $quantity $have_res into $want_res on " . body_label($anchor_id)
        . " (3 essentia)");
   if ($noaction) {
     record_action($rec, { action => 'transmute', have => $have_res, want => $want_res,
                            quantity => $quantity, result => 'simulated' });
+    add_mission_action($entry, 'transmuted resource', $quantity);
     $transmute_cap--;
     return 'simulated';
   }
@@ -1632,7 +1919,7 @@ sub transmute_resource {
     1;
   };
   if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    emit("transmute: " . $e->error, "transmute");
+    emit_debug("transmute: " . $e->error);
     record_action($rec, { action => 'transmute', have => $have_res, want => $want_res,
                           quantity => $quantity, result => 'error: ' . $e->error });
     return '';
@@ -1640,6 +1927,7 @@ sub transmute_resource {
   die $@ if $@;
   record_action($rec, { action => 'transmute', have => $have_res, want => $want_res,
                         quantity => $quantity, result => 'ok' });
+  add_mission_action($entry, 'transmuted resource', $quantity);
   $client->trade_stored_delta($anchor_id, { $have_res => -$quantity, $want_res => $quantity });
   $transmute_cap--;
   return 'transmuted';
@@ -1667,6 +1955,8 @@ sub transfer_push {
   if ($noaction) {
     record_action($rec, { action => 'transfer', ship_id => $_->{id},
                            result => 'simulated', eta => time() + 3600 }) for @$ships;
+    add_mission_action($entry, ($carrier ? 'carried ' : 'pushed ') . ($_->{type} || 'ship'))
+      for @$ships;
     mark_ship_in_flight($_) for @$ships;
     mark_ship_in_flight($carrier) if $carrier;
     return 'simulated';
@@ -1676,7 +1966,7 @@ sub transfer_push {
   };
   if (my $e = Exception::Class->caught('LacunaRPCException')) {
     my $error = $e->error;
-    emit("transfer push to " . body_label($anchor_id) . ": $error", "transfer");
+    emit_debug("transfer push to " . body_label($anchor_id) . ": $error");
     record_action($rec, { action => 'transfer', ship_id => $_->{id},
                           result => "error: $error" }) for @$ships;
     return '';
@@ -1686,6 +1976,8 @@ sub transfer_push {
   my $eta = Client::parse_time($fleet->{date_arrives}) || (time() + 3600);
   record_action($rec, { action => 'transfer', ship_id => $_->{id},
                         result => 'ok', eta => $eta }) for @$ships;
+  add_mission_action($entry, ($carrier ? 'carried ' : 'pushed ') . ($_->{type} || 'ship'))
+    for @$ships;
   mark_ship_in_flight($_) for @$ships;
   mark_ship_in_flight($carrier) if $carrier;
   return 'pushed';
@@ -1729,7 +2021,7 @@ sub transfer_ships {
     }
     next unless @self_fly || @carried;
     for my $ship (@self_fly) {
-      emit("transferring $ship->{type} $ship->{id} from " . body_label($body_id)
+      emit_debug("transferring $ship->{type} $ship->{id} from " . body_label($body_id)
            . " to anchor " . body_label($anchor_id));
       my $result = transfer_push($entry, $body_id, $anchor_id,
                                  [ token_cargo_item($body_id) ],
@@ -1751,7 +2043,7 @@ sub transfer_ships {
       last unless $pair;
       my ($carrier, $capacity) = @$pair;
       my @batch = splice(@carried, 0, $capacity);
-      emit("carrying " . join(", ", map { "$_->{type} $_->{id}" } @batch)
+      emit_debug("carrying " . join(", ", map { "$_->{type} $_->{id}" } @batch)
            . " from " . body_label($body_id) . " to anchor " . body_label($anchor_id)
            . " on $carrier->{type} $carrier->{id}");
       my $result = transfer_push($entry, $body_id, $anchor_id,
@@ -1771,7 +2063,7 @@ sub transfer_ships {
       my $note = "no docked trade ship with $ship_cargo_space hold space at "
                . body_label($body_id) . " to carry "
                . join(", ", map { "$_->{type} $_->{id}" } @carried);
-      emit($note, "transfer");
+      emit_debug($note);
       record_action($rec, { action => 'transfer', result => "error: $note" });
     }
   }
@@ -1803,11 +2095,14 @@ sub push_cargo {
     next unless $item;
     my $ship = trade_ship_for($body_id);
     next unless $ship;
-    emit("pushing $kind cargo from " . body_label($body_id) . " to "
+    my ($what, $name) = $kind =~ /^(glyph|plan) (.+)$/;
+    my $token = defined($name) ? "hauled $name $what" : "hauled $kind";
+    emit_debug("pushing $kind cargo from " . body_label($body_id) . " to "
          . body_label($anchor_id) . " on ship $ship->{id}");
     if ($noaction) {
       record_action($rec, { action => 'push', kind => $kind, from => $body_id,
                              result => 'simulated' });
+      add_mission_action($entry, $token, $item->{quantity} || 1);
       mark_ship_in_flight($ship);
       return 'simulated';
     }
@@ -1815,13 +2110,14 @@ sub push_cargo {
       $client->trade_push($trade_for{$body_id}, $anchor_id, [ $item ], { ship_id => $ship->{id} });
     };
     if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("push $kind: " . $e->error, "push");
+      emit_debug("push $kind: " . $e->error);
       next;
     }
     die $@ if $@;
     my $eta = Client::parse_time(($result->{ship} || $result->{fleet} || {})->{date_arrives});
     record_action($rec, { action => 'push', kind => $kind, from => $body_id,
                            result => 'ok', eta => $eta });
+    add_mission_action($entry, $token, $item->{quantity} || 1);
     mark_ship_in_flight($ship);
     return 'pushed';
   }
@@ -1835,24 +2131,46 @@ sub fulfill_missions {
   for my $body_id (@body_ids) {
     $ships_by_body{$body_id} = body_ships($body_id) unless $ships_by_body{$body_id};
   }
-  for my $entry (@$todo) {
-    my $rec      = $entry->{rec};
-    my $on       = $entry->{on}[0];
-    my $anchor   = $on->{body_id};
-    my $building = $on->{building_id};
-    $current_body_name = $body_name{$anchor} || $anchor;
-    my $objectives = parse_items($entry->{mission}{objectives});
-    if ($excluded{$anchor}) {
-      emit("$rec->{name}: anchor $current_body_name excluded (abandoning);"
-           . " record-only", "blocker");
-      record_action($rec, { action => 'blocker', note => 'anchor excluded (abandoning)' });
-      write_json_file(record_path($missions_dir, $rec), $rec);
+  my $index = 0;
+  while ($index < scalar @$todo) {
+    my $entry = $todo->[$index++];
+    if (!$noaction && rpc_remaining() <= $fulfill_budget_floor) {
+      mission_line($entry, 'deferred (rpc budget)');
       next;
     }
-    emit("fulfilling $rec->{name} (id $rec->{id})");
-    my $pending = 0;
-    my $hard_blocker = 0;
-    my @short;
+    my $budget_hit = eval { fulfill_one_mission($entry, $plan_lists, \@body_ids); 0 };
+    if (my $e = Exception::Class->caught('LacunaRPCBudgetException')) {
+      mission_line($entry, 'deferred (rpc budget)');
+      while ($index < scalar @$todo) {
+        mission_line($todo->[$index++], 'deferred (rpc budget)');
+      }
+      last;
+    }
+    die $@ if $@;
+  }
+  return;
+}
+
+sub fulfill_one_mission {
+  my ($entry, $plan_lists, $body_ids_ref) = @_;
+  my @body_ids = @$body_ids_ref;
+  my $rec      = $entry->{rec};
+  my $on       = $entry->{on}[0];
+  my $anchor   = $on->{body_id};
+  my $building = $on->{building_id};
+  $current_body_name = $body_name{$anchor} || $anchor;
+  my $objectives = parse_items($entry->{mission}{objectives});
+  if ($excluded{$anchor}) {
+    record_action($rec, { action => 'blocker', note => 'anchor excluded (abandoning)' });
+    write_json_file(record_path($missions_dir, $rec), $rec);
+    mission_line($entry, 'excluded anchor');
+    return;
+  }
+  emit_debug("fulfilling $rec->{name} (id $rec->{id})");
+  my $pending = 0;
+  my $hard_blocker = 0;
+  my @short;
+  my @ship_short;
 
     for my $mv (@{$objectives->{fleet_movement}}) {
       my $eta = fleet_eta_from_actions($rec, $mv);
@@ -1870,8 +2188,8 @@ sub fulfill_missions {
       }
       if (recently_probed_or_scanned_in_db($mv)) {
         unless (db_skip_recorded($rec, $mv)) {
-          emit("stars.db shows a $mv->{ship_type} arrived at $mv->{target_name} within "
-               .int($recent_arrival_window / 86400)." days; not sending");
+          emit_debug("stars.db shows a $mv->{ship_type} arrived at $mv->{target_name} within "
+                .int($recent_arrival_window / 86400)." days; not sending");
           record_action($rec, { action => 'db_skip', ship_type => $mv->{ship_type},
                                 x => $mv->{x}, y => $mv->{y},
                                 result => 'recently_probed_or_scanned' });
@@ -1886,6 +2204,7 @@ sub fulfill_missions {
         $pending++;
         $hard_blocker = 1;
         push @short, "no $mv->{ship_type} for fleet movement";
+        push @ship_short, "no $mv->{ship_type} for fleet movement";
       }
       elsif ($result eq 'error') {
         $pending++;
@@ -1907,10 +2226,11 @@ sub fulfill_missions {
     if (@{$objectives->{ships}}) {
       my $result = transfer_ships($entry, $objectives->{ships}, $anchor, \%ships_by_body, \@body_ids);
       $pending++ if $result && $result ne 'ok';
-      my @ship_short = ship_shortfall_entries($entry, $objectives->{ships}, $anchor, \%ships_by_body);
-      if (@ship_short) {
+      my @ship_shortfall = ship_shortfall_entries($entry, $objectives->{ships}, $anchor, \%ships_by_body);
+      if (@ship_shortfall) {
         $hard_blocker = 1;
-        push @short, @ship_short;
+        push @short, @ship_shortfall;
+        push @ship_short, @ship_shortfall;
       }
       $ships_by_body{$anchor} = body_ships($anchor) if $result && $result ne 'ok';
     }
@@ -2011,21 +2331,53 @@ sub fulfill_missions {
 
     if (@short) {
       my $note = "short " . join(", ", @short);
-      emit("$rec->{name}: $note", "blocker");
+      emit_debug("$rec->{name}: $note");
       record_action($rec, { action => 'blocker', note => $note });
       $pending++;
     }
 
     write_json_file(record_path($missions_dir, $rec), $rec);
-    next if $pending;
-
-    if (@{$objectives->{ships}}) {
-      my $renames = protective_renames($entry, $objectives->{ships}, $anchor, \%ships_by_body);
-      next unless $renames;
+    if (!$pending) {
+      if (@{$objectives->{ships}}) {
+        my $renames = protective_renames($entry, $objectives->{ships}, $anchor, \%ships_by_body);
+        if (!$renames) {
+          mission_line($entry, 'waiting on arrivals');
+          return;
+        }
+      }
+      attempt_completion($entry, $building, $objectives, \%ships_by_body, $anchor);
     }
-    attempt_completion($entry, $building, $objectives, \%ships_by_body, $anchor);
-  }
-  return;
+
+    my ($result, $detail);
+    if ($entry->{completed}) {
+      $result = 'completed';
+    }
+    elsif ($entry->{gone}) {
+      $result = 'gone';
+      $detail = $entry->{gone_note};
+    }
+    elsif (@short) {
+      $result = @ship_short ? 'blocked missing ships' : 'blocked waiting on resources';
+      $detail = join(", ", @short);
+    }
+    elsif ($entry->{completion_eta_pending} || $entry->{fleet_handled}) {
+      $result = 'waiting on arrivals';
+    }
+    elsif ($entry->{completion_ship_short}) {
+      $result = 'blocked missing ships';
+    }
+    elsif (my $note = $entry->{completion_note}) {
+      $result = 'blocked waiting on resources';
+      $detail = $note;
+    }
+    elsif ($entry->{completion_simulated}) {
+      $result = 'completed';
+    }
+    else {
+      $result = 'waiting on arrivals';
+    }
+    mission_line($entry, $result, $detail);
+    return;
 }
 
 sub protective_renames {
@@ -2034,33 +2386,34 @@ sub protective_renames {
   my $plan = choose_rename_plan($ships, $specs);
   if ($plan->{blocked}) {
     my $rec = $entry->{rec};
-    emit("$rec->{name}: cannot align ship consumption without eating keepers; deferring hand-in",
-         "blocker");
+    emit_debug("$rec->{name}: cannot align ship consumption without eating keepers; deferring hand-in");
     record_action($rec, { action => 'blocker', note => 'rename plans infeasible' });
     write_json_file(record_path($missions_dir, $rec), $rec);
     return 0;
   }
   return 1 if !$plan->{needed};
   my $rec = $entry->{rec};
-  emit(sprintf("%s: %d renames (%s plan) before hand-in",
-               $rec->{name}, $plan->{needed}, $plan->{mode}));
+  emit_debug(sprintf("%s: %d renames (%s plan) before hand-in",
+                $rec->{name}, $plan->{needed}, $plan->{mode}));
   for my $id (sort keys %{$plan->{renames}}) {
     my $name = $plan->{renames}{$id};
     my ($ship) = grep { ($_->{id} || 0) == $id } @$ships;
     if ($noaction) {
       record_action($rec, { action => 'rename', ship_id => $id, name => $name,
                              result => 'simulated' });
+      add_mission_action($entry, 'renamed ship');
       next;
     }
     my $ok = eval { $client->name_ship($anchor, $id, $name); 1 };
     if (my $e = Exception::Class->caught('LacunaRPCException')) {
-      emit("rename $id: " . $e->error, "rename");
+      emit_debug("rename $id: " . $e->error);
       record_action($rec, { action => 'rename', ship_id => $id, name => $name,
                              result => 'error: ' . $e->error });
       next;
     }
     die $@ if $@;
     record_action($rec, { action => 'rename', ship_id => $id, name => $name, result => 'ok' });
+    add_mission_action($entry, 'renamed ship');
     ($ship) = grep { ($_->{id} || 0) == $id } @$ships;
     $ship->{name} = $name if $ship;
   }
@@ -2077,40 +2430,47 @@ sub attempt_completion {
   }
   if ($eta_pending) {
     emit_debug("$rec->{name}: waiting for in-flight ships/cargo");
+    $entry->{completion_eta_pending} = 1;
     return;
   }
   if (@{$objectives->{ships}}) {
     my $would = mirror_consume($ships_by_body->{$anchor} || [], $objectives->{ships}, 'name');
     unless ($would->{pass}) {
       emit_debug("$rec->{name}: ship objective still short, not attempting");
+      $entry->{completion_ship_short} = 1;
       return;
     }
   }
-  emit("attempting completion of $rec->{name} (id $rec->{id})");
+  emit_debug("attempting completion of $rec->{name} (id $rec->{id})");
   if ($noaction) {
     record_action($rec, { action => 'complete', result => 'simulated' });
     write_json_file(record_path($missions_dir, $rec), $rec);
+    $entry->{completion_simulated} = 1;
     return;
   }
   my $result = eval { $client->mission_complete($building_id, $rec->{id}) };
   if (my $e = Exception::Class->caught('LacunaRPCException')) {
     my $text = $e->error;
     if ($e->code == 1013) {
-      emit("$rec->{name}: not yet completable: $text", "complete");
+      emit_debug("$rec->{name}: not yet completable: $text");
       record_action($rec, { action => 'complete', result => "1013: $text" });
       handle_fleet_shortfall($entry, $text, $ships_by_body);
+      $entry->{completion_note} = $text unless $entry->{fleet_handled};
     }
     elsif ($e->code == 1002) {
-      emit("$rec->{name}: gone from the server: $text", "complete");
+      emit_debug("$rec->{name}: gone from the server: $text");
       $rec->{status}          = 'no_longer_listed';
       $rec->{status_at}       = now_stamp();
       $rec->{status_evidence} = 'rpc:complete_mission:1002';
       $rec->{status_hint}     = 'likely_sniped_or_expired';
       record_action($rec, { action => 'complete', result => "1002: $text" });
+      $entry->{gone} = 1;
+      $entry->{gone_note} = $text;
     }
     else {
-      emit("$rec->{name}: completion failed: $text", "complete");
+      emit_debug("$rec->{name}: completion failed: $text");
       record_action($rec, { action => 'complete', result => $e->code . ": $text" });
+      $entry->{completion_note} = $e->code . ": " . $text;
     }
     write_json_file(record_path($missions_dir, $rec), $rec);
     return;
@@ -2125,7 +2485,9 @@ sub attempt_completion {
       { map { $_ => -($objectives->{resources}{$_} || 0) } keys %{$objectives->{resources}} });
   }
   write_json_file(record_path($missions_dir, $rec), $rec);
-  emit("completed: $rec->{name} (id $rec->{id})", "success");
+  emit_debug("completed: $rec->{name} (id $rec->{id})");
+  $entry->{completed} = 1;
+  $completed_on{$anchor} = 1;
   return;
 }
 
@@ -2141,30 +2503,39 @@ sub handle_fleet_shortfall {
   my $rec = $entry->{rec};
   for my $body_id (keys %$ships_by_body) {
     if (transit_to_target($ships_by_body->{$body_id} || [], $mv)) {
-      emit("a $mv->{ship_type} is already travelling to $mv->{target_name}; waiting for it",
-           "complete");
+      emit_debug("a $mv->{ship_type} is already travelling to $mv->{target_name}; waiting for it");
+      $entry->{fleet_handled} = 1;
       return;
     }
   }
   my $eta = fleet_eta_from_actions($rec, $mv);
-  return if $eta && $eta > time();
-  emit(($eta
+  if ($eta && $eta > time()) {
+    $entry->{fleet_handled} = 1;
+    return;
+  }
+  emit_debug(($eta
         ? "resending a $mv->{ship_type} to $mv->{target_name} after a passed-ETA arrival was not counted"
-        : "sending a $mv->{ship_type} to $mv->{target_name}; the server says no recent arrival"),
-       "complete");
-  send_fleet_movement($entry, $mv, $ships_by_body);
+        : "sending a $mv->{ship_type} to $mv->{target_name}; the server says no recent arrival"));
+  my $result = send_fleet_movement($entry, $mv, $ships_by_body);
+  if ($result =~ /^(?:sent|simulated)$/) {
+    $entry->{fleet_handled} = 1;
+  }
+  else {
+    $entry->{completion_note} = "no $mv->{ship_type} available to resend to $mv->{target_name}";
+  }
   return;
 }
 
 sub sst_sales {
   my ($holdings, $listed, $trades_active, $plan_lists) = @_;
+  return if !$noaction && rpc_remaining() <= $fulfill_budget_floor;
   $current_body_name = $body_name{$sst_body_id} || $sst_body_id;
   my $listed_by_letter = {};
   $listed_by_letter->{lcot_letter($_->{class_name})} += $_->{quantity} || 0 for @$listed;
   my $sellable = sellable_copies($holdings, $listed_by_letter, $copies_keep);
   return unless keys %$sellable;
   if ($trades_active) {
-    emit("SST market already has an active listing; will list more after it sells");
+    emit_debug("SST market already has an active listing; will list more after it sells");
     return;
   }
   my ($letter) = sort keys %$sellable;
@@ -2184,10 +2555,10 @@ sub sst_sales {
       next unless $source;
       my $ship = trade_ship_for($body_id);
       next unless $ship;
-      emit("hauling LCOT$letter plan copy from " . body_label($body_id) . " to "
-           . body_label($sst_body_id) . " for listing");
+      emit_debug("hauling LCOT$letter plan copy from " . body_label($body_id) . " to "
+            . body_label($sst_body_id) . " for listing");
       if ($noaction) {
-        emit("simulated: would push plan LCOT$letter to " . body_label($sst_body_id));
+        emit_debug("simulated: would push plan LCOT$letter to " . body_label($sst_body_id));
         return;
       }
       my $ok = eval {
@@ -2197,17 +2568,17 @@ sub sst_sales {
         1;
       };
       if (my $e = Exception::Class->caught('LacunaRPCException')) {
-        emit("plan haul for listing: " . $e->error, "sst");
+        emit_debug("plan haul for listing: " . $e->error);
         return;
       }
       die $@ if $@;
-      emit("plan hauled; listing next run");
+      emit_debug("plan hauled; listing next run");
       return;
     }
-    emit("sellable LCOT$letter copy exists but none is on the SST anchor or haulable to it", "sst");
+    emit_debug("sellable LCOT$letter copy exists but none is on the SST anchor or haulable to it");
     return;
   }
-  emit("listing one LCOT$letter plan copy on the SST market at $list_at essentia");
+  emit_debug("listing one LCOT$letter plan copy on the SST market at $list_at essentia");
   return if $noaction;
   my $ok = eval {
     $client->call(transporter => add_to_market => $bld,
@@ -2216,32 +2587,52 @@ sub sst_sales {
     1;
   };
   if (my $e = Exception::Class->caught('LacunaRPCException')) {
-    emit("add_to_market: " . $e->error, "sst");
+    emit_debug("add_to_market: " . $e->error);
     return;
   }
   die $@ if $@;
-  emit("listed LCOT$letter at $list_at essentia (1 essentia listing fee)", "success");
+  emit("listed LCOT$letter at $list_at essentia (1 essentia listing fee)", "sst");
   return;
 }
 
 sub summary {
   my $holdings = shift;
   $current_body_name = undef;
+  my @outstanding = outstanding_letters($holdings || {}, $copies_goal);
+  my %waiting = %run_tally;
+  my $skipped   = delete $waiting{'skipped'}   || 0;
+  my $completed = delete $waiting{'completed'} || 0;
+  my $kept      = delete $waiting{'kept'}      || 0;
+  my $gone      = delete $waiting{'gone'}      || 0;
+  my $excluded  = delete $waiting{'excluded anchor'} || 0;
+  my $waiting_total = 0;
+  $waiting_total += $_ for values %waiting;
+  my $total = $skipped + $completed + $waiting_total + $kept + $gone + $excluded;
+  my @parts = ("$skipped skipped", "$completed completed");
+  my @breakdown = map { "$waiting{$_} $_" } sort keys %waiting;
+  push @parts, "$waiting_total waiting" . (@breakdown ? " (" . join(", ", @breakdown) . ")" : "");
+  push @parts, "$kept kept" if $kept;
+  push @parts, "$gone gone" if $gone;
+  push @parts, "$excluded excluded" if $excluded;
+  emit(sprintf("summary: %d missions this run: %s; rpc %d/%d; outstanding LCOT letters: %s",
+               $total, join(", ", @parts), rpc_used(), $rpc_cap,
+               @outstanding ? join("", @outstanding) : 'none'));
   my @records = all_records($missions_dir);
   my %by_status;
   push @{$by_status{$_->{status} || 'active'}}, $_ for @records;
-  my @outstanding = outstanding_letters($holdings || {}, $copies_goal);
-  emit(sprintf("summary: %d records (%s); outstanding LCOT letters: %s",
-               scalar(@records),
-               join(", ", map { "$_ " . scalar @{$by_status{$_}} } sort keys %by_status),
-               @outstanding ? join("", @outstanding) : 'none'));
+  emit_debug("records by status",
+             { map { $_ => scalar @{$by_status{$_}} } sort keys %by_status });
   return;
 }
 
 sub run {
   parse_args();
   return offline_report() if $noaction >= 2;
-  online_run();
+  my $done = eval { online_run(); 1 };
+  if (my $e = Exception::Class->caught('LacunaRPCBudgetException')) {
+    emit("rpc budget of $rpc_cap exhausted: $e", "rpc");
+  }
+  die $@ if $@;
   return;
 }
 

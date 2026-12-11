@@ -71,11 +71,17 @@ and liquidate the surplus:
   best shipyards (live `shipyard/get_buildable` costs, cheapest
   buildable yard) **plus** the reward resources' accumulation time; and
   (b) no rewarded ship carries a stat that prioritized missions need and
-  no buildable yard produces (per-stat maximum over `can`-yards'
-  level-adjusted `attributes`). Types not buildable at any `can`-yard
-  (mission/exchange-only ships, or transiently dock-blocked yards) keep
-  their value and the rule stays inert. Zero-rate categories are
-  infinite on the pay side and skipped on the get side.
+  no listing yard produces (per-stat maximum over the level-adjusted
+  `attributes` of every yard that **lists** the type). Buildability is
+  judged by the listing, not by `can`: a `can => 0` entry only means no
+  dock or store is free at that instant (its attributes and cost describe
+  what the yard CAN build, and a queued build starts once a dock frees),
+  so a mission-paid ship is compared against the shipyard even while the
+  Space Ports are full of in-flight missions - otherwise the trade check
+  would go inert exactly when missionary keeps the docks busy. Types no
+  yard lists (mission/exchange-only ships) keep their value and the rule
+  stays inert. Zero-rate categories are infinite on the pay side and
+  skipped on the get side.
 - Missions are never presumed gone. An instance's status changes only on
   direct evidence: our own `complete_mission`/`skip_mission` outcome, or a
   fresh `get_missions` list for that Mission Command building in which a
@@ -120,11 +126,51 @@ and liquidate the surplus:
   via accumulation or a later run's cap). Glyph and plan cargo still
   travels by `trade_push`; `transporter/push_items` remains unusable
   (2 essentia, transporter at both ends).
-- **All remaining shortfalls for a mission are reported in a single
-  line** - one `blocker`-tagged emit (`<name>: short <item, item, ...>`)
-  and one blocker action carrying the same list - instead of one line per
-  resource or per kind. The mission stays pending; completion is
-  attempted only when nothing is short.
+- **One log line per mission.** Routine visibility is exactly one line per
+  vended mission - `<planet>: <title> (id <id>): <actions> -> <result>`
+  (e.g. `Friendly: Honest Dan Used Ship Deals E (id 57578): sent 1 dory,
+  transmuted 3640 resources -> blocked waiting on resources (1 dory, 11806
+  energy)`) - plus a single end-of-run summary. Actions aggregate per verb
+  (`sent 4 probes`, `pushed 2 dory`, `carried 1 scanner`,
+  `hauled 2 anthracite glyph`, `transmuted 3640 resource`, `renamed 3
+  ship`). Results: `skipped`, `completed`, `waiting on arrivals`,
+  `blocked waiting on resources (<short list>)`, `blocked missing ships`,
+  `gone`, `kept` (valuable-reward junk deliberately not skipped), `excluded
+  anchor`, `deferred (rpc budget)`. Everything else - vended/retired
+  notices, arrival detail, per-step sends/pushes/renames, SST chatter -
+  prints only under `--debug`. A run-level guard (`%line_emitted`) keeps
+  the line count at one even when several code paths touch the same
+  mission.
+- **Per-planet mission churn.** After each `get_missions` fetch: record
+  every visible instance, then skip the skippable junk (1 RPC each), then
+  decide whether to relist. Relisting stops when nothing in the visible
+  window was skippable (all Mission Command slots - up to its effective
+  level - are blocked with missions worth keeping) or when any visible
+  mission has `max_university_level` over the current band (the band is
+  the next multiple of 10 at or above the empire's tech level: 9 -> 10).
+  The server lists ascending by `max_university_level`, so an over-band
+  mission proves no unskipped in-band (LCOT) mission remains hidden
+  behind the window; it prevents the *next* relist only - everything
+  already visible is still processed and skipped. Each mission id is
+  skipped at most once per run (the server flags skips per-empire for 30
+  days), which also bounds a frozen test client. After the fulfill pass,
+  planets where a mission completed get one more churn round while
+  budget remains (completions free slots too).
+- **RPC budget.** `--rpc-cap` (default 100, login included) is a hard
+  per-run cap enforced inside `Client::_transact`: the call that would
+  exceed it throws a dedicated `LacunaRPCBudgetException` - deliberately
+  not a `LacunaRPCException` subclass, so the per-call eval handlers
+  cannot swallow it and it bubbles to run-level boundaries. Churning
+  stops when fewer than 25 RPCs remain (the fulfillment reserve);
+  dispatching stops below 5; missions never reached log `deferred (rpc
+  budget)` and wait for the next run. Cached reads cost nothing. A
+  budget escape anywhere else is caught by a top-level eval around
+  `online_run` so the run exits with a message instead of dying.
+- **Run summary.** `summary: <total> missions this run: X skipped, Y
+  completed, Z waiting (<breakdown>)[, K kept...]; rpc <used>/<cap>;
+  outstanding LCOT letters: <letters>` - counts tallied per run from the
+  mission-line results, with `waiting` broken down by exact result. The
+  old records-by-status census moved to `--debug`.
 - **Excluded bodies** (`--exclude-body Name`, repeatable; currently
   Noseeum, being abandoned) are logistics-invisible: no trade pushes, no
   ship transfers to them, no sends from them, and no transmutation for
@@ -137,8 +183,10 @@ and liquidate the surplus:
   exist.
 - Ship handling is move-and-report only: qualifying docked ships are
   transferred between colonies; shortages are reported (with a suggested
-  `shipbuild` queue line when the type is buildable, checked live via
-  `shipyard/get_buildable`). The script never writes to shipyards.
+  `shipbuild` queue line whenever any shipyard **lists** the type in
+  `shipyard/get_buildable` - `can => 0` from full docks still gets the
+  build advice, since a queued build starts once a dock frees). The
+  script never writes to shipyards.
 - Ships consumed by a mission are **server-chosen** (alphabetically by ship
   name), so a ship with higher stats than needed can be eaten while a lesser
   qualifying ship survives. Protective renaming (step 7a) reconciles the
@@ -165,11 +213,16 @@ and liquidate the surplus:
 
 - `missioncommand/get_missions(session, building_id)` returns
   `{ missions => [ { id, name, description, objectives, rewards,
-  max_university_level, date_posted } ] }`. The list is zone-scoped to the
-  building's body, capped at the building's effective level, filtered to
-  `max_university_level >= empire university level`, and excludes files the
-  empire completed or skipped in the last 30 days. Postings are seeded a few
-  per zone per hour and die at 72h or when any empire completes them.
+   max_university_level, date_posted } ] }`. The list is zone-scoped to the
+   building's body, ordered **ascending by max_university_level** (then
+   date_posted), capped at the building's effective level (the visible
+   "slots"), filtered to `max_university_level >= empire university level`,
+   deduped by mission file name, and excludes files the
+   empire completed or skipped in the last 30 days. Postings are seeded a few
+   per zone per hour and die at 72h or when any empire completes them.
+   Because the ordering is ascending, a visible over-band mission means
+   every posting behind the window is over-band too - the basis of the
+   churn stop rule.
 - `objectives` and `rewards` are arrays of pre-rendered strings (see
   "Payload formats" below). Quantities are commified; multi-count lines are
   prefixed by `sprintf("%5s %s", commify(qty), item)`.
@@ -184,7 +237,9 @@ and liquidate the surplus:
   consumes the objectives, grants rewards to that body, marks the file done
   for the empire for 30 days, and deletes the posting zone-wide.
 - `skip_mission(session, building_id, mission_id)`: free; marks the file
-  done for 30 days; the posting stays for other empires.
+  done for **the empire** for 30 days (so the posting vanishes from every
+  colony's list, not just this building's); the posting stays for other
+  empires.
 - Ship consumption at completion is server-chosen: `complete_mission` accepts
   no ship ids. For each ship objective the server selects from the anchor
   body's ships with `task => 'Docked'` and every stat `>=` the minimums,
@@ -243,7 +298,8 @@ Parsing rules:
 
 Usage: `./run_perl.sh missionary.pl [--body Name] [--config file]
 [--noaction|-n] [--debug] [--quiet] [--transmute N] [--essentia-floor N]
-[--goal N] [--keep N] [--list-at F] [--stored-ttl N] [--exclude-body Name]`
+[--goal N] [--keep N] [--list-at F] [--stored-ttl N] [--db file]
+[--rpc-cap N] [--exclude-body Name]`
 
 - `--body` / `-b`: repeatable. Restrict to named colonies (resolved with
   `Client::match_planet`). Default: all colonies.
@@ -275,6 +331,13 @@ Usage: `./run_perl.sh missionary.pl [--body Name] [--config file]
 - `--list-at`: SST ask price per surplus plan copy. Default 20.
 - `--stored-ttl`: minutes to trust cached stored-resource snapshots
   (`Client::trade_stored_resources`). Default 30.
+- `--db`: star database used to skip sends to recently probed or scanned
+  targets. Default `stars.db`.
+- `--rpc-cap`: hard per-run RPC limit, login included, enforced inside
+  `Client::_transact` (the call that would exceed it throws
+  `LacunaRPCBudgetException`). Default 100. Churning reserves 25 for
+  fulfillment; dispatch stops below 5; missions not reached log
+  `deferred (rpc budget)`.
 - `--exclude-body` / `-x`: repeatable. A body excluded from all logistics
   (no pushes to/from, no transfers to, no sends from; its missions are
   record-only). Currently used for
@@ -309,12 +372,27 @@ Usage: `./run_perl.sh missionary.pl [--body Name] [--config file]
   Confidence). Bodies without a Trade Ministry cannot be trade-push
   sources.
 
-### 3. Vend and record
+### 3. Churn and record
 
-- For each Mission Command: `mission_list(building_id)` (fresh: the 600 s
-  cache expires well before the 30-minute cadence).
-- Dedupe instances by id across buildings (the same zone posting can be
-  vended by two bodies in one zone); track which buildings vend it.
+- Per Mission Command, loop (bounded by a round cap and the RPC reserve):
+  - `mission_list(building_id)` (fresh: the 600 s cache expires well
+    before the 30-minute cadence; each skip invalidates it).
+  - Dedupe instances by id across buildings (the same zone posting can be
+    vended by two bodies in one zone); track which buildings vend it.
+    A mission already skipped this run is dropped from the work set even
+    if a stale list still shows it.
+  - Record every visible instance (below) and classify it on the spot;
+    worthwhile missions accumulate in the run's vended set.
+  - Skip every skippable (useless && `should_skip`) mission - one
+    `mission_skip` per id per run, logged as its own one-line result -
+    which frees the list slot for the next posting.
+  - Relist (loop again) only when something was skipped, **no mission over
+    the current band is visible** (an over-band mission prevents the
+    *next* relist; everything visible is still processed first), and the
+    RPC reserve allows it. In `--noaction` mode the loop runs a single
+    round: simulated skips cannot change the server's list.
+- After the fulfill pass, planets where a mission completed are churned
+  once more while budget remains (a completion also frees a slot).
 - Record every instance under `missions/<title>/<id>.json`, where `<title>`
   is the mission name sanitized with `s/[^A-Za-z0-9\-.]/_/g` (keep
   alphanumerics, `-`, `.`; everything else, including spaces, parentheses,
@@ -336,6 +414,10 @@ Usage: `./run_perl.sh missionary.pl [--body Name] [--config file]
 - Writes merge into existing files: `first_seen` and `actions` are
   preserved; `last_seen`, `seen_on`, classification refresh. Timestamps use
   `Client::format_time` (GMT).
+- The needed set and prioritized objectives (step 5) are seeded from
+  files and records **before** churning and grow incrementally as
+  LCOT/glyph-halls missions are vended mid-churn, so skip decisions see
+  everything uncovered so far.
 
 ### 4. Status transitions from fresh lists
 
@@ -405,7 +487,21 @@ may be shipped there and a completion would strand the reward:
   `shipbuild <type>` queue line; otherwise note it as a mission/
   exchange-only type (e.g. snark, bleeder, placebo, seeker, supply pod
   classes). A missing fleet-movement ship is a hard blocker for
-  transmutation (below).
+  transmutation (below). **Ingest-probe pairing**: a `scanner` or
+  `surveyor` send whose target body has no `orbitals` row in stars.db
+  also sends a `probe` to the target's system star - the closest stars.db
+  star within 5 units (bodies sit at most 2 on one axis, 1 on the other
+  from their star; no two stars have overlapping orbits). Bodies only
+  reach stars.db once their system has been probed and ingested, and
+  without the row the scan arrival mail cannot be recorded by
+  `star_db_util.pl --scan-mail`; a probe arrival lets a later ingest
+  (`star_db_util.pl --fetch`) create the row that lets a later scan-mail
+  run record this very arrival. The probe is suppressed when a probe is
+  already in transit to that star, when one has already been sent for
+  this mission, or when no probe is docked anywhere; suppression or
+  failure is a soft action note, never a mission blocker. The paired
+  probe counts as an extra `sent 1 probe` action on the mission line
+  (and one extra `send_ship` RPC against `--rpc-cap`).
 - Happiness: compare the anchor body's happiness (current or
   `estimated_body_status`). Cannot be hauled; a shortfall is a hard
   blocker for transmutation and lands in the aggregated line (below).
@@ -553,13 +649,20 @@ Run before any completion attempt whose mission has ship objectives
 - No automatic withdrawal. List at most one listing per run even after a
   sale (relist next run).
 
-### 10. Summary
+### 10. Output and summary
 
-Emit per-mission status (vended/classified/skipped/completed/retired),
-sends with ETAs, glyph/plan pushes, renames, transmutations (only when
-`--transmute` is passed), listings, essentia spent, and open blockers.
-Errors never abort the whole run; a 1010 (daily RPC limit short-circuit
-from `Client::call`) exits cleanly.
+- Each vended mission produces exactly one routine log line when its run
+  fate is known (see "Key decisions" for the format and the full result
+  vocabulary); a leftover pass after fulfillment gives kept missions their
+  line.
+- The run ends with the summary line: skipped, completed, waiting (with a
+  per-result breakdown), kept/gone/excluded extras, RPC usage against
+  `--rpc-cap`, and outstanding LCOT letters. The records-by-status census
+  prints only under `--debug`.
+- Errors never abort the whole run; a 1010 (daily RPC limit short-circuit
+  from `Client::call`) exits cleanly, and a `LacunaRPCBudgetException` is
+  caught at the churn/mission/SST boundaries (with a top-level net in
+  `run`) so the summary still prints.
 
 ## Cache notes
 
@@ -718,7 +821,41 @@ budget re-querying them:
    consumption equals the desired set; `zzm` names sort after and `aam`
    names sort before ordinary names, and both sort in increasing-stat
    order among themselves.
-9. `./run_perl.sh missionary.pl -n -n` makes zero RPC calls - no new
-   entries under `log/` for that minute, no session created - and prints
-   the disk-only report; a unit test asserts a FakeClient at level >= 2
-   records no calls at all.
+ 9. `./run_perl.sh missionary.pl -n -n` makes zero RPC calls - no new
+    entries under `log/` for that minute, no session created - and prints
+    the disk-only report; a unit test asserts a FakeClient at level >= 2
+    records no calls at all.
+10. Churn and budget tests (FakeClient): junk is skipped until the list
+    holds only worthwhile missions (skip + relist accounting); an
+    over-band mission still lets the visible junk be skipped but prevents
+    the next relist; the rpc floor stops churning before the fulfillment
+    reserve; a stale list cannot re-add a mission skipped this run; a
+    thrown `LacunaRPCBudgetException` defers the aborted mission and every
+    unstarted one with one line each; the band derivation unit test pins
+    `mission_band_for` (9->10, 10->10, 11->20).
+11. Client-level budget test (FakeUA): `Client->_transact` posts while
+    under `rpc_budget` and throws `LacunaRPCBudgetException` - not a
+    `LacunaRPCException` subclass - at the cap, with nothing reaching
+    the wire beyond it.
+12. Logging tests (capture_stdout): exactly one line per mission with the
+    `planet: title (id N): actions -> result` shape, the run summary
+    format, and the one-line guard across repeated leftover passes.
+13. Ship-trade yard semantics (FakeClient): `yard_buildable_data` counts
+    every yard that lists a type as buildable (`can_now` tracks the ones
+    that could start immediately; attributes max and build-time min span
+    all listing yards, so a fully dock-blocked yard still reports the
+    type). The ROCK OUT regression pins the live failure mode: with the
+    Jazz dory spec (hold >= 2000) in the needed set and yards listing
+    dory at can => 0, the dory-reward trade classifies useless with the
+    pay-vs-build accounting and is skippable, while 400-hold yards keep
+    the 5000-hold reward useful (unique rescue intact).
+14. Missing-ship note tests: a listed-but-dock-blocked type gets the
+    `shipbuild <type>` queue advice; a type no yard lists stays
+    mission/exchange-only.
+15. Ingest-probe pairing tests (temp SQLite stars.db): `closest_star_to`
+    picks the nearest star within cutoff and returns undef beyond it;
+    scanner and surveyor sends whose target has no orbitals row pair a
+    probe to the system star; no pairing when the orbitals row exists; a
+    probe already in transit to the star or already recorded for the
+    mission suppresses a second send; a missing probe leaves a soft
+    error note, never a blocker.

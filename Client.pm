@@ -4,7 +4,11 @@ use strict;
 
 use Carp;
 use Exception::Class (
-    'LacunaRPCException' => { fields => ['code', 'text', 'data'] }
+    'LacunaRPCException' => { fields => ['code', 'text', 'data'] },
+    # Deliberately NOT a LacunaRPCException subclass: per-call eval blocks
+    # catch LacunaRPCException only, so a budget stop bubbles up to the
+    # script's run-level boundary instead of being swallowed as an RPC error.
+    'LacunaRPCBudgetException' => { fields => ['api_method'] },
 );
 use File::Path;
 use File::Spec;
@@ -21,7 +25,13 @@ our %trade_ship_types;
   package LacunaRPCException;
   use overload 'bool' => sub { 1 },
                '""'   => sub { "LacunaRPCException ".($_[0]->code).": ".($_[0]->text)."\n" },
-               '0+'   => sub { $_[0]->code };
+               '0+'    => sub { $_[0]->code };
+}
+
+{
+  package LacunaRPCBudgetException;
+  use overload 'bool' => sub { 1 },
+               '""'   => sub { "LacunaRPCBudgetException: rpc budget exhausted before ".($_[0]->api_method)."\n" };
 }
 
 sub new {
@@ -182,6 +192,13 @@ sub _transact {
   my $api = shift;
   my $method = shift;
   my $params = shift;
+
+  # Optional hard per-run RPC budget.  When set, the call that would exceed it
+  # is not made and a LacunaRPCBudgetException is thrown instead, so callers
+  # can unwind cleanly.  Login and every other RPC all count.
+  if (defined $self->{rpc_budget} && $self->{total_calls} >= $self->{rpc_budget}) {
+    LacunaRPCBudgetException->throw(api_method => "$api/$method");
+  }
 
   # Short-circuit: if we already hit the max-requests limit during the current
   # wall-time hour, return the cached exception instead of making an RPC call
