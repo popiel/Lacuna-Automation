@@ -6,7 +6,7 @@ from stars s
 join orbitals ok on ok.name = 'Confidence'
 join orbitals o on o.star_id = s.id
 where o.subtype in ('p11', 'p12')
-  and o.size >= 40
+  and o.size >= 50
   and s.zone in ('2|-3', '3|-3')
   and o.orbit in (2, 3, 4, 5)
 order by dist limit 10;

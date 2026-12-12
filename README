@@ -13,6 +13,20 @@ activities
 show_planet [--body Name]
   Give a text representation of the status of one of your planets.
 
+show_ships [--body Name]
+  Print a cache-only inventory of all ships in the empire,
+  grouped by home planet and sorted by ship name; no RPC calls
+  are made.  Each ship shows name, type, speed, size (cargo
+  hold space), current task (docked, building, travelling
+  (with cargo, if applicable), orbiting, supply chain, waste
+  chain, ...), ETA (arrival for travelling ships, completion
+  for ships under construction), and, for trade ships not
+  staying at destination, estimated time of return.
+  Ships carrying cargo list it, comma-separated, on an
+  indented line below.  Each planet shows its cache freshness;
+  nothing is refreshed.
+  `--body` / `-b` restricts to named colonies (repeatable).
+
 build_queue [--body Name] [--queue Name]
   Try to build / upgrade something on one of your planets,
   based on a queue of desired builds.
